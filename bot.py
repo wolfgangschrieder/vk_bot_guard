@@ -2326,7 +2326,7 @@ def handle_admin_ban_command(vk, conn, from_id: int, text: str, now: int) -> boo
 
 
 def handle_manual_premium_command(vk, conn, from_id: int, text: str, now: int) -> bool:
-    match = re.fullmatch(r"/подписка(?:\\s+(.*))?", text.strip(), re.IGNORECASE)
+    match = re.fullmatch(r"/подписка(?:\s+(.*))?", text.strip(), re.IGNORECASE)
     if not match:
         return False
 
@@ -2338,7 +2338,7 @@ def handle_manual_premium_command(vk, conn, from_id: int, text: str, now: int) -
         return True
 
     argument = (match.group(1) or "").strip()
-    target_match = re.fullmatch(r"([+-])\\s+(.+)", argument)
+    target_match = re.fullmatch(r"([+-])\s+(.+)", argument)
     if not target_match:
         send_bot_message(
             vk, "Формат: /подписка + @username или /подписка - @username",
