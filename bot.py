@@ -2332,32 +2332,53 @@ def handle_manual_premium_command(vk, conn, from_id: int, text: str, now: int) -
 
     if from_id not in config.ADMIN_IDS:
         send_bot_message(
-            vk,
-            "🛡 Выдавать премиум-подписку могут только администраторы.",
+            vk, "🛡 Управление премиум-подпиской доступно только администраторам.",
             temporary=True,
         )
         return True
 
     argument = (match.group(1) or "").strip()
-    target_match = re.fullmatch(r"\+\s+(.+)", argument)
+    target_match = re.fullmatch(r"([+-])\s+(.+)", argument)
     if not target_match:
-        send_bot_message(vk, "Формат команды: /подписка + @username", temporary=True)
-        return True
-
-    target_id = resolve_target_user_id(vk, target_match.group(1))
-    if target_id <= 0:
         send_bot_message(
-            vk,
-            "❗ Не удалось найти пользователя. Укажи его как @username или @id.",
+            vk, "Формат: /подписка + @username или /подписка - @username",
             temporary=True,
         )
+        return True
+
+    action, target_text = target_match.groups()
+    target_id = resolve_target_user_id(vk, target_text)
+    if target_id <= 0:
+        send_bot_message(
+            vk, "❗ Не удалось найти пользователя. Укажи @username или @id.",
+            temporary=True,
+        )
+        return True
+
+    names = get_user_names(vk, [target_id])
+    target = mention(target_id, names.get(target_id))
+
+    if action == "-":
+        revoked = db.revoke_manual_premium(conn, target_id, now)
+        if not revoked:
+            send_bot_message(
+                vk, f"ℹ️ У {target} нет активной подписки, выданной администратором.",
+                temporary=True,
+            )
+            return True
+        if db.is_donut_premium_user(conn, target_id):
+            announcement = (
+                f"💎 Административная премиум-подписка {target} отменена.\n"
+                "Оплаченная VK Donut-подписка продолжает действовать."
+            )
+        else:
+            announcement = f"💎 Премиум-подписка {target} отозвана администрацией."
+        send_bot_message(vk, announcement, peer_id=config.CHAT_PEER_ID)
         return True
 
     previous_until = db.get_manual_premium_until(conn, target_id)
     expires_at = db.grant_manual_premium_month(conn, target_id, now)
     expires_label = datetime.fromtimestamp(expires_at, config.CHAT_TZ).strftime("%d.%m.%Y")
-    names = get_user_names(vk, [target_id])
-    target = mention(target_id, names.get(target_id))
     if previous_until > now:
         announcement = (
             "🎁 Премиум-подписка продлена!\n\n"

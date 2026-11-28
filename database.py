@@ -1371,6 +1371,23 @@ def grant_manual_premium_month(conn: sqlite3.Connection, user_id: int, now=None)
         return until
 
 
+def revoke_manual_premium(conn: sqlite3.Connection, user_id: int, now=None) -> bool:
+    """Revoke only admin-granted access; never modify a paid VK Donut subscription."""
+    timestamp = int(time.time()) if now is None else int(now)
+    with atomic(conn):
+        row = conn.execute(
+            "SELECT manual_until FROM premium_subscriptions WHERE user_id = ?",
+            (int(user_id),),
+        ).fetchone()
+        if not row or int(row["manual_until"] or 0) <= timestamp:
+            return False
+        conn.execute(
+            "UPDATE premium_subscriptions SET manual_until = 0, updated_at = ? WHERE user_id = ?",
+            (timestamp, int(user_id)),
+        )
+        return True
+
+
 def is_premium_user(conn: sqlite3.Connection, user_id: int, now=None) -> bool:
     timestamp = int(time.time()) if now is None else int(now)
     with _lock:
