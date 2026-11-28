@@ -2368,7 +2368,7 @@ def handle_manual_premium_command(vk, conn, from_id: int, text: str, now: int) -
             return True
         if db.is_donut_premium_user(conn, target_id):
             announcement = (
-                f"💎 Административная премиум-подписка {target} отменена.\\n"
+                f"💎 Административная премиум-подписка {target} отменена.\n"
                 "Оплаченная VK Donut-подписка продолжает действовать."
             )
         else:
@@ -2381,16 +2381,16 @@ def handle_manual_premium_command(vk, conn, from_id: int, text: str, now: int) -
     expires_label = datetime.fromtimestamp(expires_at, config.CHAT_TZ).strftime("%d.%m.%Y")
     if previous_until > now:
         announcement = (
-            "🎁 Премиум-подписка продлена!\\n\\n"
-            f"Для {target} добавлен ещё один месяц премиум-доступа 💎\\n"
-            f"Новый срок действия — {expires_label}.\\n"
+            "🎁 Премиум-подписка продлена!\n\n"
+            f"Для {target} добавлен ещё один месяц премиум-доступа 💎\n"
+            f"Новый срок действия — {expires_label}.\n"
             "Спасибо, что ты с нами! ✨"
         )
     else:
         announcement = (
-            "🎉 В чате новый премиум-участник!\\n\\n"
-            f"Администрация подарила {target} премиум-доступ на месяц 💎\\n"
-            f"Статус действует до {expires_label}.\\n"
+            "🎉 В чате новый премиум-участник!\n\n"
+            f"Администрация подарила {target} премиум-доступ на месяц 💎\n"
+            f"Статус действует до {expires_label}.\n"
             "Добро пожаловать в премиум-клуб! ✨"
         )
     send_bot_message(vk, announcement, peer_id=config.CHAT_PEER_ID)
