@@ -2,7 +2,7 @@ import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-import pytest
+import unittest
 
 import astra_logger as logger
 
@@ -18,10 +18,16 @@ def test_period_today_and_date():
 
 def test_invalid_period():
     now = datetime(2026, 11, 29, 20, tzinfo=ZoneInfo("Europe/Moscow"))
-    with pytest.raises(ValueError):
+    try:
         logger.parse_period("garbage", now)
-    with pytest.raises(ValueError):
+        assert False, 'Expected ValueError'
+    except ValueError:
+        pass
+    try:
         logger.parse_period("30.11 13:00 - 14:00", now)
+        assert False, 'Expected ValueError'
+    except ValueError:
+        pass
 
 
 def test_archive_deduplicates_and_exports_voice_transcript():
