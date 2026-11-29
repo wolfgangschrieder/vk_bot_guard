@@ -20,6 +20,7 @@ import config
 import database as db
 import morning_content
 import chat_stats_export
+import astra_logger
 from poker.commands import PokerCommands
 from poker.storage import PokerStore
 from poker.private_cards import VkPrivateCards
@@ -2893,6 +2894,26 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
     if not stripped.startswith("/"):
         return False
 
+    if re.match(r"^/история(?:\\s|$)", stripped, re.IGNORECASE):
+        if from_id not in config.ADMIN_IDS:
+            send_bot_message(vk, "⛔ Команда доступна только модераторам.", temporary=True)
+            return True
+        try:
+            argument = astra_logger.HISTORY_RE.fullmatch(stripped).group(1) or ""
+            start, end = astra_logger.parse_period(argument)
+            report, count = astra_logger.render_history(conn, config.CHAT_PEER_ID, start, end)
+            if not count:
+                send_bot_message(vk, "📭 За указанный период сообщений в архиве нет.", temporary=True)
+                return True
+            filename = f"astra_history_{start:%Y-%m-%d_%H%M}_{end:%H%M}.txt"
+            astra_logger.send_private_document(vk, from_id, filename, report)
+            send_bot_message(vk, f"📚 История отправлена модератору в личные сообщения ({count} сообщений).", temporary=True)
+        except ValueError as exc:
+            send_bot_message(vk, f"⚠️ {exc}", temporary=True)
+        except Exception:
+            log.exception("ASTRA Logger export failed for moderator %s", from_id)
+            send_bot_message(vk, "⚠️ Не удалось отправить файл. Разрешите сообщения сообществу и повторите команду.", temporary=True)
+        return True
     if handle_manual_premium_command(vk, conn, from_id, stripped, now):
         return True
     if handle_roulette_command(vk, conn, from_id, stripped, now, command_message):
@@ -3279,6 +3300,9 @@ def handle_new_message(vk, conn, message) -> None:
         identity = f"missing:{uuid.uuid4().hex}"
         log.error("Сообщение без id/cmid: peer=%s", peer_id)
     key = f"message:{peer_id}:{identity}"
+    if peer_id == config.CHAT_PEER_ID:
+        with db.atomic(conn):
+            astra_logger.archive(conn, message, peer_id)
     db.store_inbox(conn, key, message)
     process_inbox(vk, conn)
 
@@ -3867,6 +3891,9 @@ def run_forever() -> None:
         log.info("Poker room enabled: peer_id=%s", config.POKER_CHAT_PEER_ID)
     ACTIVE_CONN = conn
 
+    with db.atomic(conn):
+        astra_logger.ensure_schema(conn)
+        astra_logger.cleanup(conn)
     log.info("База готова: %s", config.DB_PATH)
     log.info(
         "Бот запущен: feature_chat=%s, moderation_chat=%s, timezone=%s",
