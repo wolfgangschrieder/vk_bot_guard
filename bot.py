@@ -2989,7 +2989,7 @@ def scheduler_watchdog(vk, conn) -> None:
     last_archive_cleanup_day = None
     while True:
         try:
-            today = datetime.now(config.CHAT_TIMEZONE).date()
+            today = datetime.now(config.CHAT_TZ).date()
             if today != last_archive_cleanup_day:
                 with db.atomic(conn):
                     astra_logger.cleanup(conn)
