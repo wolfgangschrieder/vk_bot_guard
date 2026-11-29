@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 import config
+import astra_logger
 
 _lock = threading.RLock()
 SCHEMA_VERSION = 23
@@ -49,6 +50,7 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout = 5000")
     try:
         _ensure_schema(conn, path if existed else None)
+        astra_logger.ensure_schema(conn)
     except BaseException:
         conn.close()
         raise
