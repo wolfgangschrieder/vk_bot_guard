@@ -715,21 +715,21 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int) -> bool:
             score = characteristics.get(trait_key, 0)
             if score:
                 profile_lines.append(f"{emoji} {title}: {score:+d}")
-    profile = "\\n".join(profile_lines)
+    profile = "\n".join(profile_lines)
     send_bot_message(vk, profile)
     return True
 
 
 
 def handle_characteristic_command(vk, conn, from_id: int, text: str, now: int) -> bool:
-    command_match = re.match(r"^/([а-яё]+)(?:\\s|$)", text.strip(), re.IGNORECASE)
+    command_match = re.match(r"^/([а-яё]+)(?:\s|$)", text.strip(), re.IGNORECASE)
     if not command_match:
         return False
     typed_key = command_match.group(1).casefold()
     trait_key = config.CHAT_CHARACTERISTIC_ALIASES.get(typed_key, typed_key)
     if trait_key not in config.CHAT_CHARACTERISTIC_BY_COMMAND:
         return False
-    match = re.fullmatch(r"/([а-яё]+)\\s+([+-])\\s+(.+)", text.strip(), re.IGNORECASE)
+    match = re.fullmatch(r"/([а-яё]+)\s+([+-])\s+(.+)", text.strip(), re.IGNORECASE)
     if not match:
         send_bot_message(vk, f"Формат: /{trait_key} + @username или /{trait_key} - @username.", temporary=True)
         return True
