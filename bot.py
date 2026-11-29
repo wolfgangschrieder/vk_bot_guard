@@ -1012,6 +1012,14 @@ def _handle_new_message(vk, conn, message) -> None:
     if is_bot_feature_chat(peer_id) and handle_stat_command(vk, conn, from_id, text, now):
         return
 
+    # Admins bypass ordinary moderation, but can still use characteristic commands.
+    if (
+        is_bot_feature_chat(peer_id)
+        and from_id in config.ADMIN_IDS
+        and handle_characteristic_command(vk, conn, from_id, text, now)
+    ):
+        return
+
     if from_id in config.ADMIN_IDS:
         return
 
