@@ -9,7 +9,7 @@ from typing import Optional
 import config
 
 _lock = threading.Lock()
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def connect(db_path: str | None = None) -> sqlite3.Connection:
@@ -104,6 +104,11 @@ def _ensure_schema(conn: sqlite3.Connection, db_path: str | None = None) -> None
             _migration_5(conn)
             conn.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)", (5, int(time.time())))
             current = 5
+
+        if current < 6:
+            _migration_6(conn)
+            conn.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)", (6, int(time.time())))
+            current = 6
 
         # Repair databases created by the previous migration path: schema
         # version 4 could exist even though migration 3 was skipped.
@@ -221,6 +226,76 @@ def _migration_5(conn: sqlite3.Connection) -> None:
             status TEXT NOT NULL DEFAULT 'pending'
         )
     """)
+
+
+def _migration_6(conn: sqlite3.Connection) -> None:
+    """Add persistent chat-characteristic scores and quota history."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS user_characteristics (
+            user_id INTEGER NOT NULL,
+            trait_key TEXT NOT NULL,
+            score INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, trait_key)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS characteristic_gives (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            giver_id INTEGER NOT NULL,
+            target_id INTEGER NOT NULL,
+            trait_key TEXT NOT NULL,
+            delta INTEGER NOT NULL CHECK(delta IN (-1, 1)),
+            week_key TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS characteristic_giver_week ON characteristic_gives(giver_id, week_key)")
+    conn.execute("CREATE INDEX IF NOT EXISTS characteristic_pair_week ON characteristic_gives(giver_id, target_id, trait_key, week_key)")
+
+
+def give_characteristic(conn: sqlite3.Connection, giver_id: int, target_id: int,
+                        trait_key: str, delta: int, *, is_admin: bool,
+                        week_key: str, regular_weekly_limit: int, now=None) -> str:
+    """Apply one characteristic and enforce the weekly limit under the DB lock."""
+    timestamp = int(time.time()) if now is None else int(now)
+    giver_id, target_id, delta = int(giver_id), int(target_id), int(delta)
+    trait_key = str(trait_key).strip()
+    if giver_id <= 0 or target_id <= 0 or delta not in {-1, 1} or not trait_key:
+        return "invalid"
+    if giver_id == target_id:
+        return "self"
+    with _lock:
+        try:
+            if not is_admin:
+                used = conn.execute(
+                    "SELECT COUNT(*) FROM characteristic_gives WHERE giver_id = ? AND week_key = ?",
+                    (giver_id, str(week_key)),
+                ).fetchone()[0]
+                if int(used) >= max(0, int(regular_weekly_limit)):
+                    return "weekly_limit"
+            conn.execute(
+                "INSERT INTO characteristic_gives(giver_id, target_id, trait_key, delta, week_key, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (giver_id, target_id, trait_key, delta, str(week_key), timestamp),
+            )
+            conn.execute(
+                "INSERT INTO user_characteristics(user_id, trait_key, score) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, trait_key) DO UPDATE SET score = score + excluded.score",
+                (target_id, trait_key, delta),
+            )
+            conn.commit()
+            return "applied"
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def get_user_characteristics(conn: sqlite3.Connection, user_id: int) -> dict[str, int]:
+    with _lock:
+        rows = conn.execute(
+            "SELECT trait_key, score FROM user_characteristics WHERE user_id = ? AND score != 0",
+            (int(user_id),),
+        ).fetchall()
+    return {str(row["trait_key"]): int(row["score"]) for row in rows}
 
 
 def prepare_king_publication(conn: sqlite3.Connection, stat_date: date, user_id: int, messages: int) -> int:

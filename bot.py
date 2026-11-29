@@ -702,12 +702,65 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int) -> bool:
     db.set_command_cooldown(conn, from_id, command_key, 0, now)
     reputation = db.get_reputation(conn, target_id)
     names = get_user_names(vk, [target_id])
-    profile = (
-        f"👤 ПРОФИЛЬ\n\n"
-        f"{mention(target_id, names.get(target_id))}\n"
-        f"⭐ Репутация: {reputation:+d}"
-    )
+    characteristics = db.get_user_characteristics(conn, target_id)
+    profile_lines = [
+        "👤 ПРОФИЛЬ",
+        "",
+        mention(target_id, names.get(target_id)),
+        f"⭐ Репутация: {reputation:+d}",
+    ]
+    if characteristics:
+        profile_lines.extend(["", "✨ ХАРАКТЕРИСТИКИ"])
+        for trait_key, emoji, title in config.CHAT_CHARACTERISTICS:
+            score = characteristics.get(trait_key, 0)
+            if score:
+                profile_lines.append(f"{emoji} {title}: {score:+d}")
+    profile = "\n".join(profile_lines)
     send_bot_message(vk, profile)
+    return True
+
+
+
+def handle_characteristic_command(vk, conn, from_id: int, text: str, now: int) -> bool:
+    command_match = re.match(r"^/([а-яё]+)(?:\s|$)", text.strip(), re.IGNORECASE)
+    if not command_match:
+        return False
+    typed_key = command_match.group(1).casefold()
+    trait_key = config.CHAT_CHARACTERISTIC_ALIASES.get(typed_key, typed_key)
+    if trait_key not in config.CHAT_CHARACTERISTIC_BY_COMMAND:
+        return False
+    match = re.fullmatch(r"/([а-яё]+)\s+([+-])\s+(.+)", text.strip(), re.IGNORECASE)
+    if not match:
+        send_bot_message(vk, f"Формат: /{trait_key} + @username или /{trait_key} - @username.", temporary=True)
+        return True
+    target_id = resolve_target_user_id(vk, match.group(3))
+    if target_id <= 0:
+        send_bot_message(vk, "❗ Укажи пользователя через @username или @id.", temporary=True)
+        return True
+    if target_id == from_id:
+        send_bot_message(vk, "❗ Нельзя назначить характеристику самому себе.", temporary=True)
+        return True
+    local_date = datetime.fromtimestamp(now, config.CHAT_TZ).date()
+    result = db.give_characteristic(
+        conn, giver_id=from_id, target_id=target_id, trait_key=trait_key,
+        delta=1 if match.group(2) == "+" else -1,
+        is_admin=from_id in config.ADMIN_IDS,
+        week_key=current_week_key(local_date),
+        regular_weekly_limit=config.CHARACTERISTIC_WEEKLY_LIMIT_REGULAR,
+        now=now,
+    )
+    if result == "weekly_limit":
+        send_bot_message(vk, "⏳ Обычный участник может выдать одну характеристику за неделю.", temporary=True)
+    elif result == "applied":
+        emoji, title = config.CHAT_CHARACTERISTIC_BY_COMMAND[trait_key]
+        names = get_user_names(vk, [from_id, target_id])
+        change = "+1" if match.group(2) == "+" else "−1"
+        send_bot_message(
+            vk,
+            f"✨ Характеристика {emoji} «{title}»: "
+            f"{mention(from_id, names.get(from_id))} → "
+            f"{mention(target_id, names.get(target_id))} ({change}).",
+        )
     return True
 
 
@@ -863,6 +916,8 @@ def handle_command(vk, conn, from_id: int, text: str, now: int) -> bool:
         return True
     if handle_profile_command(vk, conn, from_id, stripped, now):
         return True
+    if handle_characteristic_command(vk, conn, from_id, stripped, now):
+        return True
     if handle_reputation_command(vk, conn, from_id, stripped, now):
         return True
     if handle_king_mute_command(vk, conn, from_id, stripped, now):
@@ -955,6 +1010,14 @@ def _handle_new_message(vk, conn, message) -> None:
     # /stat is a restricted reporting command and must work for the
     # three explicitly allowed accounts even if one of them is an admin.
     if is_bot_feature_chat(peer_id) and handle_stat_command(vk, conn, from_id, text, now):
+        return
+
+    # Admins bypass ordinary moderation, but can still use characteristic commands.
+    if (
+        is_bot_feature_chat(peer_id)
+        and from_id in config.ADMIN_IDS
+        and handle_characteristic_command(vk, conn, from_id, text, now)
+    ):
         return
 
     if from_id in config.ADMIN_IDS:
