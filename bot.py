@@ -2986,8 +2986,14 @@ def cleanup_tick(conn, now=None):
 
 
 def scheduler_watchdog(vk, conn) -> None:
+    last_archive_cleanup_day = None
     while True:
         try:
+            today = datetime.now(config.CHAT_TIMEZONE).date()
+            if today != last_archive_cleanup_day:
+                with db.atomic(conn):
+                    astra_logger.cleanup(conn)
+                last_archive_cleanup_day = today
             scheduler_tick(vk, conn)
         except Exception:
             log.exception("Ошибка scheduler")
