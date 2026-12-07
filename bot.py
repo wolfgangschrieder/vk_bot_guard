@@ -2915,7 +2915,7 @@ def lottery_announcement_text() -> str:
 
 
 def handle_lottery_command(vk, conn, from_id: int, text: str, now: int) -> bool:
-    match = re.fullmatch(r"/лотерея(?:\\s+(анонс))?", text.strip(), re.IGNORECASE)
+    match = re.fullmatch(r"/лотерея(?:\s+(анонс))?", text.strip(), re.IGNORECASE)
     if not match:
         return False
     if match.group(1):
