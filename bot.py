@@ -2522,7 +2522,7 @@ def record_social_message(vk, conn, user_id: int, message, now: int) -> None:
         classify_media(message),
     )
     # The lottery counts only clean, plain-text messages accepted by moderation.
-    if not message_attachments(message) and not event_field(message, "geo"):
+    if (not message_attachments(message) and not event_field(message, "geo")\n            and not event_field(message, "fwd_messages")):
         if weekly_lottery.record_message(conn, user_id, message_text(message), message_time):
             send_bot_message(
                 vk,
