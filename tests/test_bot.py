@@ -181,6 +181,8 @@ class BotTests(unittest.TestCase):
             db.save_king(self.conn, today - timedelta(days=offset + 1), 10, 5)
         monday = today - timedelta(days=today.weekday())
         db.save_hero_title(self.conn, "week", monday.isoformat(), 10, 45)
+        db.save_hero_title(self.conn, "month", today.strftime("%Y-%m"), 10, 90)
+        db.save_hero_title(self.conn, "year", str(today.year), 10, 120)
         for index in range(12):
             self.conn.execute(
                 'INSERT INTO reputation_votes(giver_id, receiver_id, week_key, value, created_at) '
@@ -200,9 +202,9 @@ class BotTests(unittest.TestCase):
         self.assertIn('🏆 Герой дня: 3 раза', profile)
         self.assertIn('👑 Герой недели: 1 раз', profile)
         self.assertNotIn('(последний:', profile)
-        self.assertNotIn('Герой месяца:', profile)
-        self.assertNotIn('Герой года:', profile)
-        self.assertNotIn('Премиум подписка', profile)
+        self.assertIn('💎 Герой месяца: 1 раз', profile)
+        self.assertIn('🌟 Герой года: 1 раз', profile)
+        self.assertIn('Don Premium — расширенные возможности чата', profile)
         self.assertNotIn('В паре с:', profile)
         self.assertIn('\n📊 АКТИВНОСТЬ', profile)
         self.assertIn('Сегодня: 34 сообщения', profile)
@@ -230,13 +232,22 @@ class BotTests(unittest.TestCase):
         self.assertIn('теперь пара', self.queued('send')[-1]['message'])
 
         bot.handle_new_message(self.vk, self.conn, self.message('/profile @id1', uid=99, mid=4))
-        self.assertNotIn('💍 В паре с:', self.queued('send')[-1]['message'])
-        self.assertNotIn('💒 Вместе с:', self.queued('send')[-1]['message'])
+        self.assertIn('💍 В паре с: [id2|Test User]', self.queued('send')[-1]['message'])
+        self.assertIn('с 09.10.2026', self.queued('send')[-1]['message'])
 
         bot.handle_new_message(self.vk, self.conn, self.message('/пары', uid=3, mid=5))
         pair_list = self.queued('send')[-1]['message']
         self.assertIn('[id1|Test User] 💞 [id2|Test User]', pair_list)
         self.assertIn('Всего пар: 1', pair_list)
+
+    def test_profile_restores_manual_premium_expiry_and_donut_status(self):
+        until = db.grant_manual_premium_month(self.conn, 10, self.now)
+        bot.handle_new_message(self.vk, self.conn, self.message('/profile @kenaya', uid=99))
+        profile = self.queued('send')[-1]['message']
+        expected = datetime.fromtimestamp(until, config.CHAT_TZ).strftime("%d.%m.%Y")
+        self.assertIn("💎 Don Premium: активен", profile)
+        self.assertIn(f"📅 Подписка до: {expected}", profile)
+        self.assertNotIn("расширенные возможности чата", profile)
 
     def test_only_premium_or_admin_can_propose_but_any_member_can_accept(self):
         bot.handle_new_message(self.vk, self.conn, self.message('/свадьба @id2', uid=1))
