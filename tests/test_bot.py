@@ -156,7 +156,7 @@ class BotTests(unittest.TestCase):
         bot.handle_new_message(self.vk, self.conn, self.message('/profile @id99', uid=1))
         profile = self.queued('send')[0]['message']
         self.assertEqual(profile.splitlines()[0], '👤 [id99|Test User]')
-        self.assertEqual(profile.splitlines()[2], '🛡️ АДМИНИСТРАТОР ЧАТА')
+        self.assertEqual(profile.splitlines()[1], '🛡️ АДМИНИСТРАТОР ЧАТА')
         self.assertIn('🥉 Ранг:  1 · Новичок', profile)
         self.assertIn('💬 Сообщений за всё время: 0', profile)
 
@@ -195,7 +195,8 @@ class BotTests(unittest.TestCase):
         self.assertIn('⭐ Репутация: +12', profile)
         self.assertIn('🥉 Ранг:  1 · Новичок', profile)
         self.assertIn('💬 Сообщений за всё время: 182', profile)
-        self.assertIn('🏆 Герой дня: 3 раза (последний: 09.10.2026)', profile)
+        self.assertIn('🏆 Герой дня: 3 раза', profile)
+        self.assertNotIn('(последний:', profile)
         self.assertIn('Сегодня: 34 сообщения', profile)
         self.assertNotIn('За 7 дней:', profile)
         self.assertIn('8 октября — 61 сообщение', profile)
@@ -221,8 +222,8 @@ class BotTests(unittest.TestCase):
         self.assertIn('теперь пара', self.queued('send')[-1]['message'])
 
         bot.handle_new_message(self.vk, self.conn, self.message('/profile @id1', uid=99, mid=4))
-        self.assertIn('💍 В паре с: [id2|Test User]', self.queued('send')[-1]['message'])
-        self.assertIn('💒 Вместе с: 09.10.2026', self.queued('send')[-1]['message'])
+        self.assertNotIn('💍 В паре с:', self.queued('send')[-1]['message'])
+        self.assertNotIn('💒 Вместе с:', self.queued('send')[-1]['message'])
 
         bot.handle_new_message(self.vk, self.conn, self.message('/пары', uid=3, mid=5))
         pair_list = self.queued('send')[-1]['message']
@@ -780,9 +781,9 @@ class BotTests(unittest.TestCase):
         self.assertEqual(db.process_donut_event(self.conn, event, 50, now=self.now), 'activated')
         bot.handle_new_message(self.vk, self.conn, self.message('/profile', uid=1))
         profile = self.queued('send')[0]['message']
-        self.assertEqual(profile.splitlines()[2], '💎 ПОДДЕРЖИВАЕТ @vlgchat')
-        self.assertEqual(profile.splitlines()[3], '✨ DON-ПРЕМИУМ АКТИВЕН ✨')
         self.assertIn('⭐ Репутация:', profile)
+        self.assertNotIn('ПОДДЕРЖИВАЕТ @vlgchat', profile)
+        self.assertNotIn('DON-ПРЕМИУМ АКТИВЕН', profile)
 
     def test_admin_can_grant_and_extend_one_month_premium_subscription(self):
         bot.handle_new_message(
@@ -805,7 +806,7 @@ class BotTests(unittest.TestCase):
             self.vk, self.conn, self.message('/profile @id2', uid=99, mid=3)
         )
         profile = self.queued('send')[2]['message']
-        self.assertIn('🎁 Премиум подписка на чат: до ', profile)
+        self.assertNotIn('Премиум подписка на чат:', profile)
 
     def test_non_admin_cannot_grant_premium(self):
         bot.handle_new_message(
