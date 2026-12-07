@@ -2557,13 +2557,10 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
             return True
 
     reputation = db.get_reputation(conn, target_id)
-    marriage = db.get_marriage(conn, target_id)
     duel_record = db.get_chat_duel_record(conn, target_id)
-    names = get_user_names(vk, [target_id] + ([marriage[0]] if marriage else []))
+    names = get_user_names(vk, [target_id])
     today = datetime.fromtimestamp(now, config.CHAT_TZ).date()
     stats = db.get_user_profile_stats(conn, target_id, today)
-    donut_premium = db.is_donut_premium_user(conn, target_id)
-    manual_premium_until = db.get_manual_premium_until(conn, target_id)
     characteristics = db.get_user_characteristics(conn, target_id)
 
     def count_label(value: int, singular: str, few: str, many: str) -> str:
@@ -2574,78 +2571,55 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
         )
         return f"{value} {form}"
 
+    # Keep the profile compact and consistent: one fact per line, no optional
+    # relationship, subscription or historical-date paragraphs.
     lines = [f"👤 {mention(target_id, names.get(target_id))}"]
+    if target_id in config.ADMIN_IDS:
+        lines.append("🛡️ АДМИНИСТРАТОР ЧАТА")
     if weekly_lottery.has_won(conn, target_id):
         lines.append("🏆 Победитель ASTRA WEEKLY лотерея")
-    if target_id in config.ADMIN_IDS:
-        lines.extend(["", "🛡️ АДМИНИСТРАТОР ЧАТА"])
-    if donut_premium:
-        lines.extend([
-            "",
-            "💎 ПОДДЕРЖИВАЕТ @vlgchat",
-            "✨ DON-ПРЕМИУМ АКТИВЕН ✨",
-        ])
+
     lines.extend([
-        "",
         f"⭐ Репутация: {reputation:+d}",
-        format_chat_rank(stats['all_time_messages']),
+        format_chat_rank(stats["all_time_messages"]),
         f"💬 Сообщений за всё время: {stats['all_time_messages']:,}".replace(",", " "),
     ])
+
     nomination_wins = db.get_chat_nomination_wins(conn, target_id)
     if nomination_wins:
         lines.append(
             f"{CHAT_NOMINATION_TITLE} — "
             f"{count_label(nomination_wins, 'победа', 'победы', 'побед')}"
         )
-    if marriage:
-        partner_id, married_at = marriage
-        married_on = datetime.fromtimestamp(married_at, config.CHAT_TZ).strftime("%d.%m.%Y")
-        lines.extend([
-            f"💍 В паре с: {mention(partner_id, names.get(partner_id))}",
-            f"💒 Вместе с: {married_on}",
-        ])
-    if manual_premium_until > now:
-        expires_label = datetime.fromtimestamp(
-            manual_premium_until, config.CHAT_TZ
-        ).strftime("%d.%m.%Y")
-        lines.append(f"🎁 Премиум подписка на чат: до {expires_label}")
+
     hero_labels = {
         "day": "🏆 Герой дня",
         "week": "👑 Герой недели",
-        "month": "💎 Герой месяца",
-        "year": "🌟 Герой года",
     }
-    for period_type in ("day", "week", "month", "year"):
-        count, last_key = stats["hero_titles"][period_type]
-        if not count or not last_key:
-            continue
-        if period_type == "month":
-            last_label = datetime.strptime(last_key, "%Y-%m").strftime("%m.%Y")
-        elif period_type == "year":
-            last_label = last_key
-        else:
-            last_label = date.fromisoformat(last_key).strftime("%d.%m.%Y")
-        lines.append(
-            f"{hero_labels[period_type]}: {count_label(count, 'раз', 'раза', 'раз')} "
-            f"(последний: {last_label})"
-        )
+    for period_type in ("day", "week"):
+        count, _last_key = stats["hero_titles"][period_type]
+        if count:
+            lines.append(
+                f"{hero_labels[period_type]}: "
+                f"{count_label(count, 'раз', 'раза', 'раз')}"
+            )
+
     lines.extend([
-        "",
         f"⚔️ Дуэли: {duel_record[0]}/{duel_record[1]}",
-        "",
         "📊 АКТИВНОСТЬ",
         f"Сегодня: {count_label(stats['today'], 'сообщение', 'сообщения', 'сообщений')}",
-        *([f"За 7 дней: {count_label(stats['last_7_days'], 'сообщение', 'сообщения', 'сообщений')}"] if target_id in config.ADMIN_IDS else []),
-        "",
         "🔥 Самый активный день",
     ])
     if stats["best_day"]:
         best_date = date.fromisoformat(stats["best_day"][0])
         best_date_text = f"{best_date.day} {config.MONTH_NAMES[best_date.month - 1]}"
-        best_messages = count_label(stats["best_day"][1], "сообщение", "сообщения", "сообщений")
+        best_messages = count_label(
+            stats["best_day"][1], "сообщение", "сообщения", "сообщений"
+        )
         lines.append(f"{best_date_text} — {best_messages}")
     else:
-        lines.append("Пока нет сообщений")
+        lines.append("Нет данных")
+
     if characteristics:
         lines.extend(["", "✨ ХАРАКТЕРИСТИКИ"])
         for trait_key, emoji, title in config.CHAT_CHARACTERISTICS:
