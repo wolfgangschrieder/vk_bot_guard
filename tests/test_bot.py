@@ -179,6 +179,8 @@ class BotTests(unittest.TestCase):
                 db.record_message(self.conn, 10, timestamp)
         for offset in range(3):
             db.save_king(self.conn, today - timedelta(days=offset + 1), 10, 5)
+        monday = today - timedelta(days=today.weekday())
+        db.save_hero_title(self.conn, "week", monday.isoformat(), 10, 45)
         for index in range(12):
             self.conn.execute(
                 'INSERT INTO reputation_votes(giver_id, receiver_id, week_key, value, created_at) '
@@ -196,7 +198,14 @@ class BotTests(unittest.TestCase):
         self.assertIn('🥉 Ранг:  1 · Новичок', profile)
         self.assertIn('💬 Сообщений за всё время: 182', profile)
         self.assertIn('🏆 Герой дня: 3 раза', profile)
+        self.assertIn('👑 Герой недели: 1 раз', profile)
         self.assertNotIn('(последний:', profile)
+        self.assertNotIn('Герой месяца:', profile)
+        self.assertNotIn('Герой года:', profile)
+        self.assertNotIn('Премиум подписка', profile)
+        self.assertNotIn('В паре с:', profile)
+        self.assertIn('\n\n📊 АКТИВНОСТЬ', profile)
+        self.assertIn('\n\n✨ ХАРАКТЕРИСТИКИ', profile)
         self.assertIn('Сегодня: 34 сообщения', profile)
         self.assertNotIn('За 7 дней:', profile)
         self.assertIn('8 октября — 61 сообщение', profile)
