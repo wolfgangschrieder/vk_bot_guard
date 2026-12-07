@@ -92,6 +92,41 @@ class WeeklyLotteryTests(unittest.TestCase):
         self.assertEqual((draws["winner_id"], draws["ticket_count"]), (42, 1))
         self.assertTrue(weekly_lottery.has_won(self.conn, 42))
 
+
+    def test_active_don_winner_gets_one_week_bonus_mute_instead_of_premium(self):
+        self.assertTrue(self.earn_ticket(42))
+        self.conn.execute(
+            "INSERT INTO premium_subscriptions(user_id, active, manual_until, updated_at) "
+            "VALUES (42, 1, 0, ?)", (self.sunday_close - 10,)
+        )
+        self.conn.commit()
+        with patch.object(weekly_lottery.secrets, "choice", return_value=42):
+            self.assertEqual(weekly_lottery.settle_due_periods(self.conn, self.sunday_close), 1)
+        draw = self.conn.execute(
+            "SELECT winner_id, prize_type, prize_until FROM weekly_lottery_draws"
+        ).fetchone()
+        self.assertEqual((draw["winner_id"], draw["prize_type"], draw["prize_until"]),
+                         (42, "bonus_mute", 0))
+        premium = self.conn.execute(
+            "SELECT manual_until FROM premium_subscriptions WHERE user_id = 42"
+        ).fetchone()
+        self.assertEqual(premium["manual_until"], 0)
+        entitlement = weekly_lottery.bonus_mute_status(self.conn, 42, self.sunday_close)
+        self.assertFalse(entitlement["available"])
+        self.assertEqual(entitlement["available_from"], self.monday + 7 * 86400)
+        self.assertEqual(entitlement["expires_at"], self.monday + 14 * 86400)
+        self.assertTrue(weekly_lottery.consume_bonus_mute(
+            self.conn, "2026-12-07", 42, 77, self.monday + 7 * 86400
+        ))
+        self.assertFalse(weekly_lottery.consume_bonus_mute(
+            self.conn, "2026-12-07", 42, 78, self.monday + 7 * 86400
+        ))
+        used = weekly_lottery.bonus_mute_status(
+            self.conn, 42, self.monday + 7 * 86400 + 1
+        )
+        self.assertTrue(used["used"])
+        self.assertEqual(used["target_id"], 77)
+
     def test_empty_period_is_closed_without_awarding_a_prize(self):
         weekly_lottery.ensure_period(self.conn, self.monday)
         self.assertEqual(weekly_lottery.settle_due_periods(self.conn, self.sunday_close), 1)
