@@ -2528,7 +2528,7 @@ def record_social_message(vk, conn, user_id: int, message, now: int) -> None:
             send_bot_message(
                 vk,
                 "🎟 Ты получил билет в еженедельную лотерею ASTRA! "
-                "Теперь ты участвуешь в воскресном розыгрыше Don Premium.",
+                "Приз — Don Premium на 3 дня или, если победитель уже Don, право выдать мут на 2 часа.",
                 peer_id=config.CHAT_PEER_ID,
             )
     announce_rank_achievement(vk, user_id, previous_total)
