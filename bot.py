@@ -2621,7 +2621,7 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
         lines.append("Нет данных")
 
     if characteristics:
-        lines.append("✨ ХАРАКТЕРИСТИКИ")
+        lines.extend(["", "✨ ХАРАКТЕРИСТИКИ"])
         for trait_key, emoji, title in config.CHAT_CHARACTERISTICS:
             score = characteristics.get(trait_key, 0)
             if score:
