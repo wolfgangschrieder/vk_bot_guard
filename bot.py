@@ -2976,22 +2976,29 @@ def handle_lottery_bonus_mute_command(vk, conn, from_id: int, text: str, now: in
     if target_id == from_id:
         send_bot_message(vk, "❗ Нельзя применить призовой мут к самому себе.", temporary=True)
         return True
-    if not apply_mute(
-        vk, config.CHAT_PEER_ID, target_id, now=now,
-        reason="Приз ASTRA WEEKLY — мут на 2 часа",
-        king_id=from_id, duration_seconds=2 * 60 * 60, hourly_segments=2,
-    ):
+    try:
+        # Queue both one-hour mute segments and spend the entitlement atomically.
+        with db.atomic(conn):
+            queued = apply_mute(
+                vk, config.CHAT_PEER_ID, target_id, now=now,
+                reason="Приз ASTRA WEEKLY — мут на 2 часа",
+                king_id=from_id, duration_seconds=2 * 60 * 60, hourly_segments=2,
+            )
+            if queued and not weekly_lottery.consume_bonus_mute(
+                conn, entitlement["period_key"], from_id, target_id, now
+            ):
+                raise RuntimeError("Lottery bonus mute entitlement was already spent")
+    except Exception:
+        log.exception("Ошибка применения призового мута ASTRA WEEKLY: winner=%s target=%s",
+                      from_id, target_id)
         send_bot_message(
-            vk, "🔇 Участник уже находится под мутом. Призовое право не потрачено.",
+            vk, "⚠️ Не удалось применить призовой мут. Право не должно быть потрачено — сообщи администратору.",
             temporary=True,
         )
         return True
-    if not weekly_lottery.consume_bonus_mute(
-        conn, entitlement["period_key"], from_id, target_id, now
-    ):
-        log.error("Не удалось отметить использованным призовой мут ASTRA WEEKLY: winner=%s", from_id)
+    if not queued:
         send_bot_message(
-            vk, "⚠️ Мут поставлен, но не удалось обновить статус приза. Сообщи администратору.",
+            vk, "🔇 Участник уже находится под мутом. Призовое право не потрачено.",
             temporary=True,
         )
         return True
