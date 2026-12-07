@@ -81,6 +81,45 @@ class BotTests(unittest.TestCase):
         for _ in range(4):
             bot.deliver_outbox(self.vk, self.conn, self.now if now is None else now)
 
+
+    def test_lottery_bonus_mute_command_spends_prize_after_queueing_mute(self):
+        import weekly_lottery
+        weekly_lottery.ensure_schema(self.conn)
+        self.conn.execute(
+            "INSERT INTO weekly_lottery_bonus_mutes"
+            "(period_key,user_id,available_from,expires_at,used_at,target_id) "
+            "VALUES ('2026-10-05',1,?,?,0,0)",
+            (self.now - 60, self.now + 7 * 86400),
+        )
+        self.conn.commit()
+        with patch.object(bot, "apply_mute", return_value=True) as apply:
+            self.assertTrue(bot.handle_command(
+                self.vk, self.conn, 1, "/лотерейныймут @id2", self.now
+            ))
+        apply.assert_called_once()
+        self.assertEqual(apply.call_args.kwargs["duration_seconds"], 7200)
+        self.assertEqual(apply.call_args.kwargs["hourly_segments"], 2)
+        status = weekly_lottery.bonus_mute_status(self.conn, 1, self.now)
+        self.assertTrue(status["used"])
+        self.assertEqual(status["target_id"], 2)
+
+    def test_lottery_bonus_mute_is_not_spent_if_target_already_muted(self):
+        import weekly_lottery
+        weekly_lottery.ensure_schema(self.conn)
+        self.conn.execute(
+            "INSERT INTO weekly_lottery_bonus_mutes"
+            "(period_key,user_id,available_from,expires_at,used_at,target_id) "
+            "VALUES ('2026-10-05',1,?,?,0,0)",
+            (self.now - 60, self.now + 7 * 86400),
+        )
+        self.conn.commit()
+        with patch.object(bot, "apply_mute", return_value=False):
+            self.assertTrue(bot.handle_command(
+                self.vk, self.conn, 1, "/лотерейныймут @id2", self.now
+            ))
+        status = weekly_lottery.bonus_mute_status(self.conn, 1, self.now)
+        self.assertFalse(status["used"])
+
     def test_poker_real_mute_and_premium_release(self):
         from poker.storage import PokerStore
         store = PokerStore(Path(self.tmp.name) / "poker.db")
