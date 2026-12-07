@@ -81,6 +81,45 @@ class BotTests(unittest.TestCase):
         for _ in range(4):
             bot.deliver_outbox(self.vk, self.conn, self.now if now is None else now)
 
+
+    def test_lottery_bonus_mute_command_spends_prize_after_queueing_mute(self):
+        import weekly_lottery
+        weekly_lottery.ensure_schema(self.conn)
+        self.conn.execute(
+            "INSERT INTO weekly_lottery_bonus_mutes"
+            "(period_key,user_id,available_from,expires_at,used_at,target_id) "
+            "VALUES ('2026-10-05',1,?,?,0,0)",
+            (self.now - 60, self.now + 7 * 86400),
+        )
+        self.conn.commit()
+        with patch.object(bot, "apply_mute", return_value=True) as apply:
+            self.assertTrue(bot.handle_command(
+                self.vk, self.conn, 1, "/лотерейныймут @id2", self.now
+            ))
+        apply.assert_called_once()
+        self.assertEqual(apply.call_args.kwargs["duration_seconds"], 7200)
+        self.assertEqual(apply.call_args.kwargs["hourly_segments"], 2)
+        status = weekly_lottery.bonus_mute_status(self.conn, 1, self.now)
+        self.assertTrue(status["used"])
+        self.assertEqual(status["target_id"], 2)
+
+    def test_lottery_bonus_mute_is_not_spent_if_target_already_muted(self):
+        import weekly_lottery
+        weekly_lottery.ensure_schema(self.conn)
+        self.conn.execute(
+            "INSERT INTO weekly_lottery_bonus_mutes"
+            "(period_key,user_id,available_from,expires_at,used_at,target_id) "
+            "VALUES ('2026-10-05',1,?,?,0,0)",
+            (self.now - 60, self.now + 7 * 86400),
+        )
+        self.conn.commit()
+        with patch.object(bot, "apply_mute", return_value=False):
+            self.assertTrue(bot.handle_command(
+                self.vk, self.conn, 1, "/лотерейныймут @id2", self.now
+            ))
+        status = weekly_lottery.bonus_mute_status(self.conn, 1, self.now)
+        self.assertFalse(status["used"])
+
     def test_poker_real_mute_and_premium_release(self):
         from poker.storage import PokerStore
         store = PokerStore(Path(self.tmp.name) / "poker.db")
@@ -156,7 +195,7 @@ class BotTests(unittest.TestCase):
         bot.handle_new_message(self.vk, self.conn, self.message('/profile @id99', uid=1))
         profile = self.queued('send')[0]['message']
         self.assertEqual(profile.splitlines()[0], '👤 [id99|Test User]')
-        self.assertEqual(profile.splitlines()[2], '🛡️ АДМИНИСТРАТОР ЧАТА')
+        self.assertEqual(profile.splitlines()[1], '🛡️ АДМИНИСТРАТОР ЧАТА')
         self.assertIn('🥉 Ранг:  1 · Новичок', profile)
         self.assertIn('💬 Сообщений за всё время: 0', profile)
 
@@ -179,6 +218,10 @@ class BotTests(unittest.TestCase):
                 db.record_message(self.conn, 10, timestamp)
         for offset in range(3):
             db.save_king(self.conn, today - timedelta(days=offset + 1), 10, 5)
+        monday = today - timedelta(days=today.weekday())
+        db.save_hero_title(self.conn, "week", monday.isoformat(), 10, 45)
+        db.save_hero_title(self.conn, "month", today.strftime("%Y-%m"), 10, 90)
+        db.save_hero_title(self.conn, "year", str(today.year), 10, 120)
         for index in range(12):
             self.conn.execute(
                 'INSERT INTO reputation_votes(giver_id, receiver_id, week_key, value, created_at) '
@@ -195,7 +238,14 @@ class BotTests(unittest.TestCase):
         self.assertIn('⭐ Репутация: +12', profile)
         self.assertIn('🥉 Ранг:  1 · Новичок', profile)
         self.assertIn('💬 Сообщений за всё время: 182', profile)
-        self.assertIn('🏆 Герой дня: 3 раза (последний: 09.10.2026)', profile)
+        self.assertIn('🏆 Герой дня: 3 раза', profile)
+        self.assertIn('👑 Герой недели: 1 раз', profile)
+        self.assertNotIn('(последний:', profile)
+        self.assertIn('💎 Герой месяца: 1 раз', profile)
+        self.assertIn('🌟 Герой года: 1 раз', profile)
+        self.assertIn('Don Premium — расширенные возможности чата', profile)
+        self.assertNotIn('В паре с:', profile)
+        self.assertIn('\n📊 АКТИВНОСТЬ', profile)
         self.assertIn('Сегодня: 34 сообщения', profile)
         self.assertNotIn('За 7 дней:', profile)
         self.assertIn('8 октября — 61 сообщение', profile)
@@ -222,12 +272,21 @@ class BotTests(unittest.TestCase):
 
         bot.handle_new_message(self.vk, self.conn, self.message('/profile @id1', uid=99, mid=4))
         self.assertIn('💍 В паре с: [id2|Test User]', self.queued('send')[-1]['message'])
-        self.assertIn('💒 Вместе с: 09.10.2026', self.queued('send')[-1]['message'])
+        self.assertIn('с 09.10.2026', self.queued('send')[-1]['message'])
 
         bot.handle_new_message(self.vk, self.conn, self.message('/пары', uid=3, mid=5))
         pair_list = self.queued('send')[-1]['message']
         self.assertIn('[id1|Test User] 💞 [id2|Test User]', pair_list)
         self.assertIn('Всего пар: 1', pair_list)
+
+    def test_profile_restores_manual_premium_expiry_and_donut_status(self):
+        until = db.grant_manual_premium_month(self.conn, 10, self.now)
+        bot.handle_new_message(self.vk, self.conn, self.message('/profile @kenaya', uid=99))
+        profile = self.queued('send')[-1]['message']
+        expected = datetime.fromtimestamp(until, config.CHAT_TZ).strftime("%d.%m.%Y")
+        self.assertIn("💎 Don Premium: активен", profile)
+        self.assertIn(f"📅 Подписка до: {expected}", profile)
+        self.assertNotIn("расширенные возможности чата", profile)
 
     def test_only_premium_or_admin_can_propose_but_any_member_can_accept(self):
         bot.handle_new_message(self.vk, self.conn, self.message('/свадьба @id2', uid=1))
@@ -780,9 +839,9 @@ class BotTests(unittest.TestCase):
         self.assertEqual(db.process_donut_event(self.conn, event, 50, now=self.now), 'activated')
         bot.handle_new_message(self.vk, self.conn, self.message('/profile', uid=1))
         profile = self.queued('send')[0]['message']
-        self.assertEqual(profile.splitlines()[2], '💎 ПОДДЕРЖИВАЕТ @vlgchat')
-        self.assertEqual(profile.splitlines()[3], '✨ DON-ПРЕМИУМ АКТИВЕН ✨')
         self.assertIn('⭐ Репутация:', profile)
+        self.assertNotIn('ПОДДЕРЖИВАЕТ @vlgchat', profile)
+        self.assertNotIn('DON-ПРЕМИУМ АКТИВЕН', profile)
 
     def test_admin_can_grant_and_extend_one_month_premium_subscription(self):
         bot.handle_new_message(
@@ -805,7 +864,7 @@ class BotTests(unittest.TestCase):
             self.vk, self.conn, self.message('/profile @id2', uid=99, mid=3)
         )
         profile = self.queued('send')[2]['message']
-        self.assertIn('🎁 Премиум подписка на чат: до ', profile)
+        self.assertNotIn('Премиум подписка на чат:', profile)
 
     def test_non_admin_cannot_grant_premium(self):
         bot.handle_new_message(

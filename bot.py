@@ -20,6 +20,7 @@ import config
 import database as db
 import morning_content
 import chat_stats_export
+import weekly_lottery
 from poker.commands import PokerCommands
 from poker.storage import PokerStore
 from poker.private_cards import VkPrivateCards
@@ -2332,32 +2333,53 @@ def handle_manual_premium_command(vk, conn, from_id: int, text: str, now: int) -
 
     if from_id not in config.ADMIN_IDS:
         send_bot_message(
-            vk,
-            "🛡 Выдавать премиум-подписку могут только администраторы.",
+            vk, "🛡 Управление премиум-подпиской доступно только администраторам.",
             temporary=True,
         )
         return True
 
     argument = (match.group(1) or "").strip()
-    target_match = re.fullmatch(r"\+\s+(.+)", argument)
+    target_match = re.fullmatch(r"([+-])\s+(.+)", argument)
     if not target_match:
-        send_bot_message(vk, "Формат команды: /подписка + @username", temporary=True)
-        return True
-
-    target_id = resolve_target_user_id(vk, target_match.group(1))
-    if target_id <= 0:
         send_bot_message(
-            vk,
-            "❗ Не удалось найти пользователя. Укажи его как @username или @id.",
+            vk, "Формат: /подписка + @username или /подписка - @username",
             temporary=True,
         )
+        return True
+
+    action, target_text = target_match.groups()
+    target_id = resolve_target_user_id(vk, target_text)
+    if target_id <= 0:
+        send_bot_message(
+            vk, "❗ Не удалось найти пользователя. Укажи @username или @id.",
+            temporary=True,
+        )
+        return True
+
+    names = get_user_names(vk, [target_id])
+    target = mention(target_id, names.get(target_id))
+
+    if action == "-":
+        revoked = db.revoke_manual_premium(conn, target_id, now)
+        if not revoked:
+            send_bot_message(
+                vk, f"ℹ️ У {target} нет активной подписки, выданной администратором.",
+                temporary=True,
+            )
+            return True
+        if db.is_donut_premium_user(conn, target_id):
+            announcement = (
+                f"💎 Административная премиум-подписка {target} отменена.\n"
+                "Оплаченная VK Donut-подписка продолжает действовать."
+            )
+        else:
+            announcement = f"💎 Премиум-подписка {target} отозвана администрацией."
+        send_bot_message(vk, announcement, peer_id=config.CHAT_PEER_ID)
         return True
 
     previous_until = db.get_manual_premium_until(conn, target_id)
     expires_at = db.grant_manual_premium_month(conn, target_id, now)
     expires_label = datetime.fromtimestamp(expires_at, config.CHAT_TZ).strftime("%d.%m.%Y")
-    names = get_user_names(vk, [target_id])
-    target = mention(target_id, names.get(target_id))
     if previous_until > now:
         announcement = (
             "🎁 Премиум-подписка продлена!\n\n"
@@ -2492,12 +2514,23 @@ def announce_rank_achievement(vk, user_id: int, previous_total: int) -> None:
 
 def record_social_message(vk, conn, user_id: int, message, now: int) -> None:
     previous_total = db.get_total_message_count(conn, user_id)
+    message_time = message_field(message, "date", now)
     db.record_message(
         conn,
         user_id,
-        message_field(message, "date", now),
+        message_time,
         classify_media(message),
     )
+    # The lottery counts only clean, plain-text messages accepted by moderation.
+    if (not message_attachments(message) and not event_field(message, "geo")
+            and not event_field(message, "fwd_messages")):
+        if weekly_lottery.record_message(conn, user_id, message_text(message), message_time):
+            send_bot_message(
+                vk,
+                "🎟 Ты получил билет в еженедельную лотерею ASTRA! "
+                "Приз — Don Premium на 3 дня или, если победитель уже Don, право выдать мут на 2 часа.",
+                peer_id=config.CHAT_PEER_ID,
+            )
     announce_rank_achievement(vk, user_id, previous_total)
 
 
@@ -2524,13 +2557,10 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
             return True
 
     reputation = db.get_reputation(conn, target_id)
-    marriage = db.get_marriage(conn, target_id)
     duel_record = db.get_chat_duel_record(conn, target_id)
-    names = get_user_names(vk, [target_id] + ([marriage[0]] if marriage else []))
+    names = get_user_names(vk, [target_id])
     today = datetime.fromtimestamp(now, config.CHAT_TZ).date()
     stats = db.get_user_profile_stats(conn, target_id, today)
-    donut_premium = db.is_donut_premium_user(conn, target_id)
-    manual_premium_until = db.get_manual_premium_until(conn, target_id)
     characteristics = db.get_user_characteristics(conn, target_id)
 
     def count_label(value: int, singular: str, few: str, many: str) -> str:
@@ -2541,39 +2571,52 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
         )
         return f"{value} {form}"
 
+    # Keep the profile compact and consistent: one fact per line, no optional
+    # relationship, subscription or historical-date paragraphs.
     lines = [f"👤 {mention(target_id, names.get(target_id))}"]
     if target_id in config.ADMIN_IDS:
-        lines.extend(["", "🛡️ АДМИНИСТРАТОР ЧАТА"])
-    if donut_premium:
-        lines.extend([
-            "",
-            "💎 ПОДДЕРЖИВАЕТ @vlgchat",
-            "✨ DON-ПРЕМИУМ АКТИВЕН ✨",
-        ])
+        lines.append("🛡️ АДМИНИСТРАТОР ЧАТА")
+    if weekly_lottery.has_won(conn, target_id):
+        lines.append("🏆 Победитель ASTRA WEEKLY лотерея")
+
     lines.extend([
-        "",
         f"⭐ Репутация: {reputation:+d}",
-        format_chat_rank(stats['all_time_messages']),
+        format_chat_rank(stats["all_time_messages"]),
         f"💬 Сообщений за всё время: {stats['all_time_messages']:,}".replace(",", " "),
     ])
+
     nomination_wins = db.get_chat_nomination_wins(conn, target_id)
     if nomination_wins:
         lines.append(
             f"{CHAT_NOMINATION_TITLE} — "
             f"{count_label(nomination_wins, 'победа', 'победы', 'побед')}"
         )
+
+    # Restore the premium block: active status, admin-granted expiry, and
+    # the Don Premium call-to-action for members without premium access.
+    if db.is_premium_user(conn, target_id, now):
+        lines.append("💎 Don Premium: активен")
+        manual_until = db.get_manual_premium_until(conn, target_id)
+        if manual_until > now:
+            expiry_text = datetime.fromtimestamp(
+                manual_until, config.CHAT_TZ
+            ).strftime("%d.%m.%Y")
+            lines.append(f"📅 Подписка до: {expiry_text}")
+    else:
+        lines.extend([
+            "💎 Don Premium — расширенные возможности чата",
+            "Оформи подписку и получи доступ к дополнительным функциям",
+        ])
+
+    marriage = db.get_marriage(conn, target_id)
     if marriage:
         partner_id, married_at = marriage
-        married_on = datetime.fromtimestamp(married_at, config.CHAT_TZ).strftime("%d.%m.%Y")
-        lines.extend([
-            f"💍 В паре с: {mention(partner_id, names.get(partner_id))}",
-            f"💒 Вместе с: {married_on}",
-        ])
-    if manual_premium_until > now:
-        expires_label = datetime.fromtimestamp(
-            manual_premium_until, config.CHAT_TZ
+        partner_name = mention(partner_id, get_user_names(vk, [partner_id]).get(partner_id))
+        married_on = datetime.fromtimestamp(
+            married_at, config.CHAT_TZ
         ).strftime("%d.%m.%Y")
-        lines.append(f"🎁 Премиум подписка на чат: до {expires_label}")
+        lines.append(f"💍 В паре с: {partner_name} · с {married_on}")
+
     hero_labels = {
         "day": "🏆 Герой дня",
         "week": "👑 Герой недели",
@@ -2581,36 +2624,29 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
         "year": "🌟 Герой года",
     }
     for period_type in ("day", "week", "month", "year"):
-        count, last_key = stats["hero_titles"][period_type]
-        if not count or not last_key:
-            continue
-        if period_type == "month":
-            last_label = datetime.strptime(last_key, "%Y-%m").strftime("%m.%Y")
-        elif period_type == "year":
-            last_label = last_key
-        else:
-            last_label = date.fromisoformat(last_key).strftime("%d.%m.%Y")
-        lines.append(
-            f"{hero_labels[period_type]}: {count_label(count, 'раз', 'раза', 'раз')} "
-            f"(последний: {last_label})"
-        )
+        count, _last_key = stats["hero_titles"][period_type]
+        if count:
+            lines.append(
+                f"{hero_labels[period_type]}: "
+                f"{count_label(count, 'раз', 'раза', 'раз')}"
+            )
+
     lines.extend([
-        "",
         f"⚔️ Дуэли: {duel_record[0]}/{duel_record[1]}",
-        "",
         "📊 АКТИВНОСТЬ",
         f"Сегодня: {count_label(stats['today'], 'сообщение', 'сообщения', 'сообщений')}",
-        *([f"За 7 дней: {count_label(stats['last_7_days'], 'сообщение', 'сообщения', 'сообщений')}"] if target_id in config.ADMIN_IDS else []),
-        "",
         "🔥 Самый активный день",
     ])
     if stats["best_day"]:
         best_date = date.fromisoformat(stats["best_day"][0])
         best_date_text = f"{best_date.day} {config.MONTH_NAMES[best_date.month - 1]}"
-        best_messages = count_label(stats["best_day"][1], "сообщение", "сообщения", "сообщений")
+        best_messages = count_label(
+            stats["best_day"][1], "сообщение", "сообщения", "сообщений"
+        )
         lines.append(f"{best_date_text} — {best_messages}")
     else:
-        lines.append("Пока нет сообщений")
+        lines.append("Нет данных")
+
     if characteristics:
         lines.extend(["", "✨ ХАРАКТЕРИСТИКИ"])
         for trait_key, emoji, title in config.CHAT_CHARACTERISTICS:
@@ -2864,6 +2900,178 @@ def handle_king_mute_command(vk, conn, from_id: int, text: str, now: int,
     return True
 
 
+
+def lottery_announcement_text() -> str:
+    return (
+        "🎟 ЛОТЕРЕЯ\n\n"
+        "🎫 1 билет за 1 000 засчитываемых текстовых сообщений.\n"
+        "🏆 Розыгрыш: каждое воскресенье в 21:00 МСК.\n"
+        "🎁 Приз: Don Premium на 3 дня. Если победитель Don — возможность выдать мут на 2 часа.\n\n"
+        "Участие бесплатное. Один билет на участника за неделю. "
+        "Период: понедельник 00:00 — воскресенье 20:59 МСК. Лимит — 30 сообщений в час.\n"
+        "Команды, медиа, короткие сообщения, повторы подряд и сообщения, удалённые за нарушения, не учитываются.\n\n"
+        "Проверь свой прогресс командой /лотерея. Список обладателей билетов: /участники."
+    )
+
+
+def handle_lottery_command(vk, conn, from_id: int, text: str, now: int) -> bool:
+    match = re.fullmatch(r"/лотерея(?:\s+(анонс))?", text.strip(), re.IGNORECASE)
+    if not match:
+        return False
+    if match.group(1):
+        if from_id not in config.ADMIN_IDS:
+            send_bot_message(vk, "🛡 Публиковать анонс лотереи могут только администраторы.",
+                             temporary=True)
+        else:
+            send_bot_message(vk, lottery_announcement_text(), peer_id=config.CHAT_PEER_ID)
+        return True
+
+    status = weekly_lottery.user_status(conn, from_id, now)
+    draw_at = weekly_lottery.next_draw(now).strftime("%d.%m.%Y в %H:%M")
+    send_bot_message(
+        vk,
+        "🎟 ЛОТЕРЕЯ\n\n"
+        f"📈 Прогресс: {status['messages']:,} / 1 000 сообщений.".replace(",", " ") + "\n\n"
+        f"✍️ До билета осталось: {status['remaining']:,}.".replace(",", " ") + "\n\n"
+        f"🏆 Ближайший розыгрыш: {draw_at} МСК\n\n"
+        "🎁 Приз: Don Premium на 3 дня. Если победитель Don - возможность дать мут на 2 часа.\n\n"
+        "Билет выдаётся автоматически после 1 000 засчитываемых текстовых сообщений. "
+        "Один билет на участника за неделю, участие бесплатное.\n\n"
+        "Период: понедельник 00:00 — воскресенье 20:59 МСК. Лимит — 30 сообщений в час. "
+        "Команды, медиа, короткие сообщения, повторы подряд и сообщения, удалённые за нарушения, не учитываются.\n\n"
+        "Список обладателей билетов: /участники",
+        peer_id=config.CHAT_PEER_ID,
+    )
+    return True
+
+
+
+def handle_lottery_bonus_mute_command(vk, conn, from_id: int, text: str, now: int) -> bool:
+    if not re.fullmatch(r"/лотерейныймут(?:\s+.+)?", text.strip(), re.IGNORECASE):
+        return False
+    entitlement = weekly_lottery.bonus_mute_status(conn, from_id, now)
+    if entitlement is None:
+        send_bot_message(vk, "🎟 У тебя нет призового права на мут от ASTRA WEEKLY.", temporary=True)
+        return True
+    if entitlement["used"]:
+        send_bot_message(vk, "🎟 Призовое право уже использовано. Оно одноразовое.", temporary=True)
+        return True
+    if entitlement["expired"]:
+        send_bot_message(vk, "⌛ Срок действия призового мута истёк.", temporary=True)
+        return True
+    if not entitlement["available"]:
+        available_at = datetime.fromtimestamp(
+            int(entitlement["available_from"]), config.CHAT_TZ
+        ).strftime("%d.%m.%Y в %H:%M")
+        send_bot_message(
+            vk, f"⏳ Призовое право станет доступно {available_at} МСК.",
+            temporary=True,
+        )
+        return True
+
+    target_id = resolve_target_user_id(vk, text)
+    if target_id <= 0:
+        send_bot_message(vk, "❗ Укажи участника через @username или @id.", temporary=True)
+        return True
+    if target_id == from_id:
+        send_bot_message(vk, "❗ Нельзя применить призовой мут к самому себе.", temporary=True)
+        return True
+    try:
+        # Queue both one-hour mute segments and spend the entitlement atomically.
+        with db.atomic(conn):
+            queued = apply_mute(
+                vk, config.CHAT_PEER_ID, target_id, now=now,
+                reason="Приз ASTRA WEEKLY — мут на 2 часа",
+                king_id=from_id, duration_seconds=2 * 60 * 60, hourly_segments=2,
+            )
+            if queued and not weekly_lottery.consume_bonus_mute(
+                conn, entitlement["period_key"], from_id, target_id, now
+            ):
+                raise RuntimeError("Lottery bonus mute entitlement was already spent")
+    except Exception:
+        log.exception("Ошибка применения призового мута ASTRA WEEKLY: winner=%s target=%s",
+                      from_id, target_id)
+        send_bot_message(
+            vk, "⚠️ Не удалось применить призовой мут. Право не должно быть потрачено — сообщи администратору.",
+            temporary=True,
+        )
+        return True
+    if not queued:
+        send_bot_message(
+            vk, "🔇 Участник уже находится под мутом. Призовое право не потрачено.",
+            temporary=True,
+        )
+        return True
+    names = get_user_names(vk, [target_id])
+    send_bot_message(
+        vk,
+        f"🎟 Приз ASTRA WEEKLY использован: {mention(target_id, names.get(target_id))} "
+        "получает мут на 2 часа.",
+        peer_id=config.CHAT_PEER_ID,
+    )
+    return True
+
+
+def handle_lottery_participants_command(vk, conn, from_id: int, text: str, now: int) -> bool:
+    if not re.fullmatch(r"/участники", text.strip(), re.IGNORECASE):
+        return False
+    holders = weekly_lottery.ticket_holders(conn, now)
+    if not holders:
+        send_bot_message(vk, "🎟 Пока никто не получил билет в текущем розыгрыше.",
+                         peer_id=config.CHAT_PEER_ID)
+        return True
+    user_ids = [int(item["user_id"]) for item in holders]
+    names = get_user_names(vk, user_ids)
+    header = f"🎟 ОБЛАДАТЕЛИ БИЛЕТОВ ASTRA — {len(holders)}\n\n"
+    lines = [
+        f"{index}. {mention(user_id, names.get(user_id))}"
+        for index, user_id in enumerate(user_ids, 1)
+    ]
+    # Keep each VK message comfortably below the platform message-size limit.
+    chunks = []
+    current = header
+    for line in lines:
+        if len(current) + len(line) + 1 > 3500:
+            chunks.append(current)
+            current = "🎟 Продолжение списка\n\n"
+        current += line + "\n"
+    if current.strip():
+        chunks.append(current.rstrip())
+    for chunk in chunks:
+        send_bot_message(vk, chunk, peer_id=config.CHAT_PEER_ID)
+    return True
+
+
+def publish_due_lottery_results(vk, conn, timestamp: int) -> None:
+    weekly_lottery.settle_due_periods(conn, timestamp)
+    for draw in weekly_lottery.pending_announcements(conn):
+        if draw["winner_id"]:
+            winner_id = int(draw["winner_id"])
+            names = get_user_names(vk, [winner_id])
+            winner = mention(winner_id, names.get(winner_id))
+            message = (
+                "🎉 ИТОГИ ЛОТЕРЕИ ASTRA!\n\n"
+                f"🎟 Билеты получили: {draw['ticket_count']} участника\n\n"
+                f"🏆 Победитель: {winner}\n\n"
+                + (
+                    "🎁 Приз: право выдать одному участнику мут на 2 часа. "
+                    "Использовать в течение следующей недели командой /лотерейныймут @username.\n\n"
+                    if draw.get("prize_type") == "bonus_mute"
+                    else "🎁 Приз: Don Premium на 3 дня!\n\n"
+                )
+                + "Поздравляем победителя! Спасибо всем за активность и участие.\n"
+                + "Следующий розыгрыш начнётся в понедельник — у вас будет новая возможность получить билет!"
+            )
+        else:
+            message = (
+                "🎟 ИТОГИ ЛОТЕРЕИ ASTRA\n\n"
+                "На этой неделе никто не получил билет, поэтому победитель не определён.\n"
+                "Новый период начнётся в понедельник в 00:00 МСК. Участвуйте!"
+            )
+        if send_bot_message(vk, message, peer_id=config.CHAT_PEER_ID) > 0:
+            weekly_lottery.mark_announced(conn, draw["period_key"], timestamp)
+
+
 def handle_command(vk, conn, from_id: int, text: str, now: int,
                    command_message=None) -> bool:
     stripped = text.strip()
@@ -2873,6 +3081,12 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
         return False
 
     if handle_manual_premium_command(vk, conn, from_id, stripped, now):
+        return True
+    if handle_lottery_command(vk, conn, from_id, stripped, now):
+        return True
+    if handle_lottery_bonus_mute_command(vk, conn, from_id, stripped, now):
+        return True
+    if handle_lottery_participants_command(vk, conn, from_id, stripped, now):
         return True
     if handle_roulette_command(vk, conn, from_id, stripped, now, command_message):
         return True
@@ -3523,6 +3737,9 @@ def scheduler_tick(vk, conn, now=None):
     global ACTIVE_CONN
     ACTIVE_CONN = conn
     now = datetime.now(config.CHAT_TZ) if now is None else now.astimezone(config.CHAT_TZ)
+    lottery_timestamp = int(now.timestamp())
+    weekly_lottery.ensure_period(conn, lottery_timestamp)
+    publish_due_lottery_results(vk, conn, lottery_timestamp)
     export_key = f"chat-stats-export:{now.date().isoformat()}"
     if not db.scheduler_event_claimed(conn, export_key):
         if chat_stats_export.export_history(conn, now.date()):
