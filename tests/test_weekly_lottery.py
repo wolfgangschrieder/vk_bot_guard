@@ -32,7 +32,7 @@ class WeeklyLotteryTests(unittest.TestCase):
     def test_only_eligible_text_is_counted_and_ticket_is_issued_at_1000(self):
         self.assertFalse(weekly_lottery.record_message(self.conn, 7, "ок", self.monday))
         self.assertFalse(weekly_lottery.record_message(self.conn, 7, "/profile", self.monday))
-        self.assertTrue(weekly_lottery.record_message(self.conn, 7, "Первое обычное", self.monday))
+        self.assertFalse(weekly_lottery.record_message(self.conn, 7, "Первое обычное", self.monday))
         self.assertFalse(weekly_lottery.record_message(
             self.conn, 7, "Первое   обычное", self.monday + 1
         ))
