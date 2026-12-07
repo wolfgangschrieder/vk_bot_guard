@@ -45,7 +45,21 @@ def ensure_schema(conn) -> None:
                 ticket_count INTEGER NOT NULL DEFAULT 0,
                 prize_until INTEGER NOT NULL DEFAULT 0,
                 drawn_at INTEGER NOT NULL,
-                announced_at INTEGER NOT NULL DEFAULT 0
+                announced_at INTEGER NOT NULL DEFAULT 0,
+                prize_type TEXT NOT NULL DEFAULT 'premium'
+            )
+        """)
+        draw_columns = {row["name"] for row in conn.execute("PRAGMA table_info(weekly_lottery_draws)")}
+        if "prize_type" not in draw_columns:
+            conn.execute("ALTER TABLE weekly_lottery_draws ADD COLUMN prize_type TEXT NOT NULL DEFAULT 'premium'")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS weekly_lottery_bonus_mutes (
+                period_key TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                available_from INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                used_at INTEGER NOT NULL DEFAULT 0,
+                target_id INTEGER NOT NULL DEFAULT 0
             )
         """)
         conn.execute(
@@ -189,7 +203,7 @@ def settle_due_periods(conn, timestamp: int) -> int:
     settled = 0
     with db.atomic(conn):
         due = conn.execute(
-            "SELECT period_key FROM weekly_lottery_periods "
+            "SELECT period_key, starts_at FROM weekly_lottery_periods "
             "WHERE status = 'open' AND closes_at <= ? ORDER BY closes_at",
             (int(timestamp),),
         ).fetchall()
@@ -211,7 +225,17 @@ def settle_due_periods(conn, timestamp: int) -> int:
             ).fetchall()
             winner_id = secrets.choice([int(row["user_id"]) for row in tickets]) if tickets else 0
             prize_until = 0
-            if winner_id:
+            prize_type = "none" if not winner_id else "premium"
+            if winner_id and db.is_premium_user(conn, winner_id, int(timestamp)):
+                prize_type = "bonus_mute"
+                period_start = int(item["starts_at"])
+                conn.execute(
+                    "INSERT INTO weekly_lottery_bonus_mutes"
+                    "(period_key, user_id, available_from, expires_at, used_at, target_id) "
+                    "VALUES (?, ?, ?, ?, 0, 0)",
+                    (key, winner_id, period_start + 7 * 86400, period_start + 14 * 86400),
+                )
+            elif winner_id:
                 premium = conn.execute(
                     "SELECT manual_until FROM premium_subscriptions WHERE user_id = ?",
                     (winner_id,),
@@ -226,9 +250,9 @@ def settle_due_periods(conn, timestamp: int) -> int:
                 )
             conn.execute(
                 "INSERT INTO weekly_lottery_draws"
-                "(period_key, winner_id, ticket_count, prize_until, drawn_at, announced_at) "
-                "VALUES (?, ?, ?, ?, ?, 0)",
-                (key, winner_id, len(tickets), prize_until, int(timestamp)),
+                "(period_key, winner_id, ticket_count, prize_until, drawn_at, announced_at, prize_type) "
+                "VALUES (?, ?, ?, ?, ?, 0, ?)",
+                (key, winner_id, len(tickets), prize_until, int(timestamp), prize_type),
             )
             conn.execute(
                 "UPDATE weekly_lottery_periods SET status = 'drawn' WHERE period_key = ?",
@@ -242,10 +266,44 @@ def pending_announcements(conn) -> list[dict]:
     ensure_schema(conn)
     with db.atomic(conn):
         rows = conn.execute(
-            "SELECT period_key, winner_id, ticket_count, prize_until, drawn_at "
+            "SELECT period_key, winner_id, ticket_count, prize_until, drawn_at, prize_type "
             "FROM weekly_lottery_draws WHERE announced_at = 0 ORDER BY drawn_at, period_key"
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+
+def bonus_mute_status(conn, user_id: int, timestamp: int) -> dict | None:
+    """Return the most recent lottery mute entitlement and its current state."""
+    ensure_schema(conn)
+    with db.atomic(conn):
+        row = conn.execute(
+            "SELECT period_key, user_id, available_from, expires_at, used_at, target_id "
+            "FROM weekly_lottery_bonus_mutes WHERE user_id = ? "
+            "ORDER BY available_from DESC LIMIT 1",
+            (int(user_id),),
+        ).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    result["used"] = int(result["used_at"] or 0) > 0
+    result["available"] = int(result["available_from"]) <= int(timestamp) < int(result["expires_at"])
+    result["expired"] = int(timestamp) >= int(result["expires_at"])
+    return result
+
+
+def consume_bonus_mute(conn, period_key: str, user_id: int, target_id: int, timestamp: int) -> bool:
+    """Spend a bonus mute only while it is valid and still unused."""
+    ensure_schema(conn)
+    with db.atomic(conn):
+        cursor = conn.execute(
+            "UPDATE weekly_lottery_bonus_mutes SET used_at = ?, target_id = ? "
+            "WHERE period_key = ? AND user_id = ? AND used_at = 0 "
+            "AND available_from <= ? AND expires_at > ?",
+            (int(timestamp), int(target_id), str(period_key), int(user_id),
+             int(timestamp), int(timestamp)),
+        )
+        return cursor.rowcount == 1
 
 
 def mark_announced(conn, period_key: str, timestamp: int) -> None:
