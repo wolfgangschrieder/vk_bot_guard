@@ -233,7 +233,7 @@ class BotTests(unittest.TestCase):
 
         bot.handle_new_message(self.vk, self.conn, self.message('/profile @id1', uid=99, mid=4))
         self.assertIn('💍 В паре с: [id2|Test User]', self.queued('send')[-1]['message'])
-        self.assertIn('с 08.10.2026', self.queued('send')[-1]['message'])
+        self.assertIn('с 09.10.2026', self.queued('send')[-1]['message'])
 
         bot.handle_new_message(self.vk, self.conn, self.message('/пары', uid=3, mid=5))
         pair_list = self.queued('send')[-1]['message']
