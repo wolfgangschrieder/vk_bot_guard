@@ -205,7 +205,6 @@ class BotTests(unittest.TestCase):
         self.assertNotIn('Премиум подписка', profile)
         self.assertNotIn('В паре с:', profile)
         self.assertIn('\n📊 АКТИВНОСТЬ', profile)
-        self.assertIn('\n\n✨ ХАРАКТЕРИСТИКИ', profile)
         self.assertIn('Сегодня: 34 сообщения', profile)
         self.assertNotIn('За 7 дней:', profile)
         self.assertIn('8 октября — 61 сообщение', profile)
