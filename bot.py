@@ -2947,7 +2947,7 @@ def handle_lottery_command(vk, conn, from_id: int, text: str, now: int) -> bool:
 
 
 def handle_lottery_bonus_mute_command(vk, conn, from_id: int, text: str, now: int) -> bool:
-    if not re.fullmatch(r"/лотерейныймут(?:\\s+.+)?", text.strip(), re.IGNORECASE):
+    if not re.fullmatch(r"/лотерейныймут(?:\s+.+)?", text.strip(), re.IGNORECASE):
         return False
     entitlement = weekly_lottery.bonus_mute_status(conn, from_id, now)
     if entitlement is None:
