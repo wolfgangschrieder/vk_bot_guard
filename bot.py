@@ -2592,11 +2592,38 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
             f"{count_label(nomination_wins, 'победа', 'победы', 'побед')}"
         )
 
+    # Restore the premium block: active status, admin-granted expiry, and
+    # the Don Premium call-to-action for members without premium access.
+    if db.is_premium_user(conn, target_id, now):
+        lines.append("💎 Don Premium: активен")
+        manual_until = db.get_manual_premium_until(conn, target_id)
+        if manual_until > now:
+            expiry_text = datetime.fromtimestamp(
+                manual_until, config.CHAT_TZ
+            ).strftime("%d.%m.%Y")
+            lines.append(f"📅 Подписка до: {expiry_text}")
+    else:
+        lines.extend([
+            "💎 Don Premium — расширенные возможности чата",
+            "Оформи подписку и получи доступ к дополнительным функциям",
+        ])
+
+    marriage = db.get_marriage(conn, target_id)
+    if marriage:
+        partner_id, married_at = marriage
+        partner_name = mention(partner_id, get_user_names(vk, [partner_id]).get(partner_id))
+        married_on = datetime.fromtimestamp(
+            married_at, config.CHAT_TZ
+        ).strftime("%d.%m.%Y")
+        lines.append(f"💍 В паре с: {partner_name} · с {married_on}")
+
     hero_labels = {
         "day": "🏆 Герой дня",
         "week": "👑 Герой недели",
+        "month": "💎 Герой месяца",
+        "year": "🌟 Герой года",
     }
-    for period_type in ("day", "week"):
+    for period_type in ("day", "week", "month", "year"):
         count, _last_key = stats["hero_titles"][period_type]
         if count:
             lines.append(
