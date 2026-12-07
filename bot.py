@@ -2528,7 +2528,7 @@ def record_social_message(vk, conn, user_id: int, message, now: int) -> None:
             send_bot_message(
                 vk,
                 "🎟 Ты получил билет в еженедельную лотерею ASTRA! "
-                "Теперь ты участвуешь в воскресном розыгрыше Don Premium.",
+                "Приз — Don Premium на 3 дня или, если победитель уже Don, право выдать мут на 2 часа.",
                 peer_id=config.CHAT_PEER_ID,
             )
     announce_rank_achievement(vk, user_id, previous_total)
@@ -2903,16 +2903,14 @@ def handle_king_mute_command(vk, conn, from_id: int, text: str, now: int,
 
 def lottery_announcement_text() -> str:
     return (
-        "🎟 ASTRA — ЕЖЕНЕДЕЛЬНАЯ ЛОТЕРЕЯ\n\n"
-        "Пиши сообщения в социальном чате и получи шанс выиграть Don Premium!\n\n"
+        "🎟 ЛОТЕРЕЯ\n\n"
         "🎫 1 билет за 1 000 засчитываемых текстовых сообщений.\n"
-        "⏱ Новый период: понедельник 00:00 — воскресенье 20:59 МСК.\n"
         "🏆 Розыгрыш: каждое воскресенье в 21:00 МСК.\n"
-        "🎁 Приз: Don Premium на 3 дня.\n\n"
-        "Учитываются только обычные текстовые сообщения длиной от 3 символов. "
-        "Команды, медиа, спам, повторы подряд и сообщения сверх лимита 30 в час не учитываются.\n"
-        "Участие бесплатное. Один участник получает не более одного билета за неделю.\n\n"
-        "Проверь свой прогресс командой /лотерея. Список обладателей билетов — /участники."
+        "🎁 Приз: Don Premium на 3 дня. Если победитель Don — возможность выдать мут на 2 часа.\n\n"
+        "Участие бесплатное. Один билет на участника за неделю. "
+        "Период: понедельник 00:00 — воскресенье 20:59 МСК. Лимит — 30 сообщений в час.\n"
+        "Команды, медиа, короткие сообщения, повторы подряд и сообщения, удалённые за нарушения, не учитываются.\n\n"
+        "Проверь свой прогресс командой /лотерея. Список обладателей билетов: /участники."
     )
 
 
@@ -2930,25 +2928,85 @@ def handle_lottery_command(vk, conn, from_id: int, text: str, now: int) -> bool:
 
     status = weekly_lottery.user_status(conn, from_id, now)
     draw_at = weekly_lottery.next_draw(now).strftime("%d.%m.%Y в %H:%M")
-    if status["closed"]:
-        state = "⏳ Приём сообщений за эту неделю завершён."
-    elif status["ticket"]:
-        state = "🎟 Билет уже получен! Ты участвуешь в розыгрыше."
-    else:
-        state = f"📈 Прогресс: {status['messages']} / 1 000 сообщений.\n" \
-                f"✍️ До билета осталось: {status['remaining']}."
     send_bot_message(
         vk,
-        "🎟 ASTRA — ЛОТЕРЕЯ\n\n"
-        f"{state}\n\n"
-        f"🏆 Ближайший розыгрыш: {draw_at} МСК\n"
-        "🎁 Приз: Don Premium на 3 дня.\n\n"
+        "🎟 ЛОТЕРЕЯ\n\n"
+        f"📈 Прогресс: {status['messages']:,} / 1 000 сообщений.".replace(",", " ") + "\n\n"
+        f"✍️ До билета осталось: {status['remaining']:,}.".replace(",", " ") + "\n\n"
+        f"🏆 Ближайший розыгрыш: {draw_at} МСК\n\n"
+        "🎁 Приз: Don Premium на 3 дня. Если победитель Don - возможность дать мут на 2 часа.\n\n"
         "Билет выдаётся автоматически после 1 000 засчитываемых текстовых сообщений. "
-        "Один билет на участника за неделю, участие бесплатное.\n"
-        "Период: понедельник 00:00 — воскресенье 20:59 МСК. "
-        "Лимит — 30 сообщений в час. Команды, медиа, короткие сообщения, "
-        "повторы подряд и сообщения, удалённые за нарушения, не учитываются.\n\n"
+        "Один билет на участника за неделю, участие бесплатное.\n\n"
+        "Период: понедельник 00:00 — воскресенье 20:59 МСК. Лимит — 30 сообщений в час. "
+        "Команды, медиа, короткие сообщения, повторы подряд и сообщения, удалённые за нарушения, не учитываются.\n\n"
         "Список обладателей билетов: /участники",
+        peer_id=config.CHAT_PEER_ID,
+    )
+    return True
+
+
+
+def handle_lottery_bonus_mute_command(vk, conn, from_id: int, text: str, now: int) -> bool:
+    if not re.fullmatch(r"/лотерейныймут(?:\s+.+)?", text.strip(), re.IGNORECASE):
+        return False
+    entitlement = weekly_lottery.bonus_mute_status(conn, from_id, now)
+    if entitlement is None:
+        send_bot_message(vk, "🎟 У тебя нет призового права на мут от ASTRA WEEKLY.", temporary=True)
+        return True
+    if entitlement["used"]:
+        send_bot_message(vk, "🎟 Призовое право уже использовано. Оно одноразовое.", temporary=True)
+        return True
+    if entitlement["expired"]:
+        send_bot_message(vk, "⌛ Срок действия призового мута истёк.", temporary=True)
+        return True
+    if not entitlement["available"]:
+        available_at = datetime.fromtimestamp(
+            int(entitlement["available_from"]), config.CHAT_TZ
+        ).strftime("%d.%m.%Y в %H:%M")
+        send_bot_message(
+            vk, f"⏳ Призовое право станет доступно {available_at} МСК.",
+            temporary=True,
+        )
+        return True
+
+    target_id = resolve_target_user_id(vk, text)
+    if target_id <= 0:
+        send_bot_message(vk, "❗ Укажи участника через @username или @id.", temporary=True)
+        return True
+    if target_id == from_id:
+        send_bot_message(vk, "❗ Нельзя применить призовой мут к самому себе.", temporary=True)
+        return True
+    try:
+        # Queue both one-hour mute segments and spend the entitlement atomically.
+        with db.atomic(conn):
+            queued = apply_mute(
+                vk, config.CHAT_PEER_ID, target_id, now=now,
+                reason="Приз ASTRA WEEKLY — мут на 2 часа",
+                king_id=from_id, duration_seconds=2 * 60 * 60, hourly_segments=2,
+            )
+            if queued and not weekly_lottery.consume_bonus_mute(
+                conn, entitlement["period_key"], from_id, target_id, now
+            ):
+                raise RuntimeError("Lottery bonus mute entitlement was already spent")
+    except Exception:
+        log.exception("Ошибка применения призового мута ASTRA WEEKLY: winner=%s target=%s",
+                      from_id, target_id)
+        send_bot_message(
+            vk, "⚠️ Не удалось применить призовой мут. Право не должно быть потрачено — сообщи администратору.",
+            temporary=True,
+        )
+        return True
+    if not queued:
+        send_bot_message(
+            vk, "🔇 Участник уже находится под мутом. Призовое право не потрачено.",
+            temporary=True,
+        )
+        return True
+    names = get_user_names(vk, [target_id])
+    send_bot_message(
+        vk,
+        f"🎟 Приз ASTRA WEEKLY использован: {mention(target_id, names.get(target_id))} "
+        "получает мут на 2 часа.",
         peer_id=config.CHAT_PEER_ID,
     )
     return True
@@ -2995,9 +3053,14 @@ def publish_due_lottery_results(vk, conn, timestamp: int) -> None:
                 "🎉 ИТОГИ ЛОТЕРЕИ ASTRA!\n\n"
                 f"🎟 Билеты получили: {draw['ticket_count']} участника\n\n"
                 f"🏆 Победитель: {winner}\n\n"
-                "🎁 Приз: Don Premium на 3 дня!\n\n"
-                "Поздравляем победителя! Спасибо всем за активность и участие.\n"
-                "Следующий розыгрыш начнётся в понедельник — у вас будет новая возможность получить билет!"
+                + (
+                    "🎁 Приз: право выдать одному участнику мут на 2 часа. "
+                    "Использовать в течение следующей недели командой /лотерейныймут @username.\n\n"
+                    if draw.get("prize_type") == "bonus_mute"
+                    else "🎁 Приз: Don Premium на 3 дня!\n\n"
+                )
+                + "Поздравляем победителя! Спасибо всем за активность и участие.\n"
+                + "Следующий розыгрыш начнётся в понедельник — у вас будет новая возможность получить билет!"
             )
         else:
             message = (
@@ -3020,6 +3083,8 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
     if handle_manual_premium_command(vk, conn, from_id, stripped, now):
         return True
     if handle_lottery_command(vk, conn, from_id, stripped, now):
+        return True
+    if handle_lottery_bonus_mute_command(vk, conn, from_id, stripped, now):
         return True
     if handle_lottery_participants_command(vk, conn, from_id, stripped, now):
         return True
