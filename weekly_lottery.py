@@ -226,7 +226,15 @@ def settle_due_periods(conn, timestamp: int) -> int:
             winner_id = secrets.choice([int(row["user_id"]) for row in tickets]) if tickets else 0
             prize_until = 0
             prize_type = "none" if not winner_id else "premium"
-            if winner_id and db.is_premium_user(conn, winner_id, int(timestamp)):
+            premium = None
+            if winner_id:
+                premium = conn.execute(
+                    "SELECT active, manual_until FROM premium_subscriptions WHERE user_id = ?",
+                    (winner_id,),
+                ).fetchone()
+            # Only an active VK Donut subscription receives the alternative mute.
+            # Manually granted premium remains eligible for the regular 3-day extension.
+            if winner_id and premium and bool(premium["active"]):
                 prize_type = "bonus_mute"
                 period_start = int(item["starts_at"])
                 conn.execute(
@@ -236,10 +244,6 @@ def settle_due_periods(conn, timestamp: int) -> int:
                     (key, winner_id, period_start + 7 * 86400, period_start + 14 * 86400),
                 )
             elif winner_id:
-                premium = conn.execute(
-                    "SELECT manual_until FROM premium_subscriptions WHERE user_id = ?",
-                    (winner_id,),
-                ).fetchone()
                 current_until = int(premium["manual_until"] or 0) if premium else 0
                 prize_until = max(int(timestamp), current_until) + PREMIUM_PRIZE_SECONDS
                 conn.execute(
