@@ -179,6 +179,18 @@ cd /opt/vk_bot_guard
 
 Команда читает базу без изменений, показывает состояния, номера заданий, адресатов и ошибки. Токен и тексты сообщений не выводятся. `done` означает подтверждённую доставку; `pending` — ожидание; `failed` — нужна проверка; `cancelled` — доставка отменена. Новая попытка старого сообщения не создаётся автоматически после смены `.env`. Для проверки актуального доступа отправьте новую `/stat`; не переотправляйте неоднозначные старые уведомления без проверки чата.
 
+## 🎟 ASTRA Weekly Lottery
+
+The social chat has a free weekly lottery. A participant receives one ticket automatically after **1,000 eligible text messages** in a weekly period (Monday 00:00 through Sunday 20:59, Moscow time). The draw runs on Sunday at 21:00.
+
+- Only plain text messages of at least 3 characters are counted.
+- Commands, media, forwarded messages, moderation violations, spam, consecutive duplicate text and messages above 30 per rolling hour are excluded.
+- Each participant can receive one ticket per period.
+- The winner receives 3 days of manual Don Premium. Existing manual premium is extended; paid VK Donut status is not changed.
+- `/лотерея` shows personal progress; admins can publish the public announcement with `/лотерея анонс`.
+- `/участники` lists current ticket holders.
+- Period activity, tickets, draw history and prize grants are stored in SQLite. Draws and premium awards are idempotent across restarts.
+
 ## ♠ ASTRA Poker Room
 
 Poker runs in a separate VK conversation when `POKER_CHAT_PEER_ID` is set. Access is **premium-only**: members with an active social-chat premium subscription (Donut or manual grant) and configured `ADMIN_IDS` may write messages and play. All other participants receive a real VK read-only restriction; the bot refreshes these restrictions and releases them when premium becomes active. The community must have permission to manage conversation restrictions.
