@@ -71,6 +71,8 @@ HERO_MUTE_SECONDS = {"day": 3600, "week": 4 * 3600, "month": 8 * 3600, "year": 2
 HERO_MUTE_LABELS = {"day": "1 час", "week": "4 часа", "month": "8 часов", "year": "24 часа"}
 HERO_MUTE_PRIORITY = {"day": 1, "week": 2, "month": 3, "year": 4}
 
+MODERATION_CHAT_RULES_TEXT = "📌 **КАК ОБЩАТЬСЯ В ЧАТЕ**\n\n[РАЗРЕШЕНО 1 СООБЩЕНИЕ РАЗ В 10 МИНУТ]\n\n1. Уважайте участников — без оскорблений и унижений.\n2. Не переходите на личности — обсуждайте темы, а не собеседников.\n3. Не провоцируйте конфликты, не угрожайте и не занимайтесь травлей.\n4. Не флудите, не спамьте\n5. Не злоупотребляйте матом, капсом и повторяющимися сообщениями.\n6. Уважайте решения администрации и установленные ограничения.\n\nЗа нарушения предусмотрены удаление сообщений, временные ограничения и исключение из чата."
+
 
 def menu_keyboard() -> dict:
     return {
@@ -2983,6 +2985,13 @@ def process_message(vk, conn, message) -> None:
     now = int(time.time())
 
     if event_field(message, "action") or message_field(message, "out"):
+        return
+
+    if is_moderation_chat(peer_id) and text.strip().casefold() == "/правила":
+        if from_id in config.ADMIN_IDS:
+            send_bot_message(vk, MODERATION_CHAT_RULES_TEXT, peer_id=peer_id)
+        else:
+            delete_message(vk, message)
         return
 
     if is_bot_feature_chat(peer_id) and db.is_chat_blacklisted(conn, from_id):
