@@ -21,15 +21,15 @@ class DatabaseTests(unittest.TestCase):
         result = db.register_message(self.conn, 1, 2, now=1000)
         self.assertFalse(result["should_mute"])
 
-    def test_second_message_within_hour_is_muted(self):
+    def test_second_message_within_ten_minutes_is_muted(self):
         db.register_message(self.conn, 1, 2, now=1000)
         result = db.register_message(self.conn, 1, 2, now=1001)
         self.assertTrue(result["should_mute"])
         self.assertFalse(result["already_muted"])
 
-    def test_message_after_hour_is_allowed(self):
+    def test_message_after_ten_minutes_is_allowed(self):
         db.register_message(self.conn, 1, 2, now=1000)
-        result = db.register_message(self.conn, 1, 2, now=4600)
+        result = db.register_message(self.conn, 1, 2, now=1600)
         self.assertFalse(result["should_mute"])
 
     def test_muted_user_stays_muted(self):
