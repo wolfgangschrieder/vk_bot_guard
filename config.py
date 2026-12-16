@@ -80,7 +80,7 @@ BLOCKED_USER_IDS = {
     if part.strip().isdigit()
 }
 
-RATE_LIMIT_SECONDS = 60 * 60
+RATE_LIMIT_SECONDS = 10 * 60
 MUTE_SECONDS = 60 * 60
 PROFILE_DAILY_LIMIT_REGULAR = 2
 PROFILE_DAILY_LIMIT_PREMIUM = 5
@@ -180,7 +180,7 @@ POLITICAL_TERMS = (
 )
 
 LIMIT_MUTE_REASON = (
-    "⏳ Лимит: 1 сообщение в час. Сообщение удалено, доступ ограничен на 1 час."
+    "⏳ Лимит: 1 сообщение в 10 минут. Сообщение удалено, доступ ограничен на 1 час."
 )
 
 PROSTITUTION_MUTE_REASON = (
