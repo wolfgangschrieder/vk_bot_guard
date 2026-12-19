@@ -77,7 +77,7 @@ class AstraAiTests(unittest.TestCase):
     def test_dialogue_history_is_bounded_and_expires(self):
         with patch.object(astra_ai.time, "time", return_value=1000):
             astra_ai._remember_turn(777, "первый вопрос", "первый ответ")
-        self.assertEqual(len(astra_ai._get_admin_history(777)), 2)
+            self.assertEqual(len(astra_ai._get_admin_history(777)), 2)
         with patch.object(astra_ai.time, "time", return_value=1000 + astra_ai.HISTORY_TTL_SECONDS + 1):
             self.assertEqual(astra_ai._get_admin_history(777), [])
 
