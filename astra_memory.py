@@ -329,6 +329,9 @@ def ensure_schema(conn) -> None:
         "INSERT OR IGNORE INTO astra_schema_migrations(version, applied_at) VALUES (?, ?)",
         (SCHEMA_VERSION, int(time.time())),
     )
+    # executescript() commits implicitly, while the final migration marker starts
+    # a new implicit transaction. Do not leak it into the bot's shared connection.
+    conn.commit()
 
 
 def archive(conn, message: Any, peer_id: int) -> bool:

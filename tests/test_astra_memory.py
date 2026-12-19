@@ -14,6 +14,9 @@ class AstraMemoryTests(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
 
+    def test_schema_setup_does_not_leave_open_transaction(self):
+        self.assertFalse(self.conn.in_transaction)
+
     def test_archive_message_and_user_counters(self):
         message = {
             "id": 101, "conversation_message_id": 7, "peer_id": 2000000002,
