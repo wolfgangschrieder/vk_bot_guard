@@ -66,6 +66,40 @@ class AstraMemoryTests(unittest.TestCase):
         context = astra_memory.build_context(self.conn, 2000000002, "встречу")
         self.assertTrue(any("встречу" in row["text"] for row in context))
 
+    def test_legacy_logger_archive_is_migrated_without_data_loss(self):
+        legacy = sqlite3.connect(":memory:")
+        legacy.row_factory = sqlite3.Row
+        legacy.execute("""
+            CREATE TABLE astra_messages (
+                peer_id INTEGER NOT NULL, identity TEXT NOT NULL, message_id INTEGER,
+                cmid INTEGER, author_id INTEGER NOT NULL, created_at INTEGER NOT NULL,
+                text TEXT NOT NULL DEFAULT '', reply_id INTEGER,
+                attachments TEXT NOT NULL DEFAULT '[]', voice_transcript TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(peer_id, identity)
+            )
+        """)
+        legacy.execute("""
+            INSERT INTO astra_messages VALUES
+            (2000000002, 'id:77', 77, 9, 44, 1700000000, 'Старое сообщение',
+             5, '["photo","audio_message"]', 'Голосовая расшифровка')
+        """)
+        astra_memory.ensure_schema(legacy)
+        row = legacy.execute(
+            "SELECT * FROM astra_messages WHERE identity='id:77'"
+        ).fetchone()
+        self.assertEqual(row["text"], "Старое сообщение")
+        self.assertEqual(row["reply_to_id"], 5)
+        self.assertIn("photo", row["attachments_json"])
+        transcript = legacy.execute(
+            "SELECT transcript FROM astra_transcripts WHERE message_identity='id:77'"
+        ).fetchone()
+        self.assertEqual(transcript["transcript"], "Голосовая расшифровка")
+        preserved = legacy.execute(
+            "SELECT text FROM astra_messages_legacy_v1 WHERE identity='id:77'"
+        ).fetchone()
+        self.assertEqual(preserved["text"], "Старое сообщение")
+        legacy.close()
+
     def test_outgoing_and_action_events_are_ignored(self):
         self.assertFalse(astra_memory.archive(self.conn, {"id": 1, "from_id": 4, "out": 1}, 2))
         self.assertFalse(astra_memory.archive(self.conn, {"id": 2, "from_id": 4, "action": {"type": "x"}}, 2))

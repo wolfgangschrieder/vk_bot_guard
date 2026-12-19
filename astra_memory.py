@@ -14,7 +14,7 @@ from typing import Any, Iterable
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_FORWARD_DEPTH = 5
 MAX_JSON_CHARS = 200_000
 
@@ -120,7 +120,99 @@ def _voice_transcripts(attachments: Iterable[Any]) -> list[dict]:
     return found
 
 
+def _prepare_legacy_schema(conn) -> bool:
+    """Preserve and migrate the first ASTRA LOGGER table layout if it exists."""
+    table = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='astra_messages'"
+    ).fetchone()
+    if not table:
+        return False
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(astra_messages)")}
+    if "id" in columns and "attachments_json" in columns:
+        return False
+    legacy_name = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='astra_messages_legacy_v1'"
+    ).fetchone()
+    if legacy_name:
+        raise RuntimeError(
+            "ASTRA MEMORY: legacy archive and migration backup both exist; manual review required"
+        )
+    conn.execute("ALTER TABLE astra_messages RENAME TO astra_messages_legacy_v1")
+    return True
+
+
+def _import_legacy_archive(conn) -> None:
+    marker = conn.execute(
+        "SELECT 1 FROM astra_schema_migrations WHERE version=2"
+    ).fetchone()
+    if marker:
+        return
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='astra_messages_legacy_v1'"
+    ).fetchone()
+    if exists:
+        rows = conn.execute("SELECT * FROM astra_messages_legacy_v1").fetchall()
+        now = int(time.time())
+        for row in rows:
+            old = dict(row)
+            peer_id = _as_int(old.get("peer_id"))
+            identity = str(old.get("identity") or "")
+            author_id = _as_int(old.get("author_id"))
+            created_at = _as_int(old.get("created_at"), now)
+            if peer_id <= 0 or not identity or author_id <= 0:
+                continue
+            try:
+                old_kinds = json.loads(old.get("attachments") or "[]")
+            except (TypeError, ValueError):
+                old_kinds = []
+            attachments = [
+                {"type": str(kind), "metadata": {}}
+                for kind in old_kinds if isinstance(kind, (str, int))
+            ]
+            text_value = str(old.get("text") or "")
+            reply_id = _as_int(old.get("reply_id")) or None
+            payload = {
+                "id": _as_int(old.get("message_id")),
+                "cmid": _as_int(old.get("cmid")),
+                "from_id": author_id,
+                "date": created_at,
+                "text": text_value,
+                "attachments": attachments,
+            }
+            conn.execute("""
+                INSERT OR IGNORE INTO astra_messages(
+                    peer_id, identity, vk_message_id, cmid, author_id, created_at, text,
+                    reply_to_id, attachments_json, payload_json, archived_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                peer_id, identity, _as_int(old.get("message_id")) or None,
+                _as_int(old.get("cmid")) or None, author_id, created_at, text_value,
+                reply_id, _json(attachments), _json(payload), now,
+            ))
+            conn.execute("""
+                INSERT INTO astra_users(peer_id, user_id, first_seen_at, last_seen_at, message_count)
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(peer_id, user_id) DO UPDATE SET
+                    first_seen_at=MIN(astra_users.first_seen_at, excluded.first_seen_at),
+                    last_seen_at=MAX(astra_users.last_seen_at, excluded.last_seen_at),
+                    message_count=astra_users.message_count + 1
+            """, (peer_id, author_id, created_at, created_at))
+            transcript = str(old.get("voice_transcript") or "").strip()
+            if transcript:
+                conn.execute("""
+                    INSERT OR IGNORE INTO astra_transcripts(
+                        peer_id, message_identity, attachment_index, status, transcript,
+                        provider, created_at, updated_at
+                    ) VALUES (?, ?, 0, 'done', ?, 'vk_legacy', ?, ?)
+                """, (peer_id, identity, transcript, created_at, now))
+    conn.execute(
+        "INSERT OR IGNORE INTO astra_schema_migrations(version, applied_at) VALUES (2, ?)",
+        (int(time.time()),),
+    )
+
+
 def ensure_schema(conn) -> None:
+    _prepare_legacy_schema(conn)
     """Create ASTRA tables idempotently; does not touch the main migration version."""
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS astra_schema_migrations (
@@ -230,6 +322,7 @@ def ensure_schema(conn) -> None:
     except Exception as exc:
         # LIKE-based search remains available on SQLite builds without FTS5.
         log.info("ASTRA MEMORY: FTS5 unavailable; using LIKE search: %s", exc)
+    _import_legacy_archive(conn)
     conn.execute(
         "INSERT OR IGNORE INTO astra_schema_migrations(version, applied_at) VALUES (?, ?)",
         (SCHEMA_VERSION, int(time.time())),
