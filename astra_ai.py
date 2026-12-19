@@ -152,8 +152,7 @@ def _route_request(query: str) -> dict[str, Any]:
             {"role": "system", "content": "Ты классификатор намерений. Следуй формату JSON."},
             {"role": "user", "content": prompt},
         ])
-        try:
-            match = re.search(r"\{.*\}", raw, re.S)
+        match = re.search(r"\{.*\}", raw, re.S)
         data = json.loads(match.group(0) if match else raw)
         source = data.get("source")
         if source not in {"general", "archive", "both"}:
