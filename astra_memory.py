@@ -65,7 +65,9 @@ def _normalize_attachment(attachment: Any) -> dict:
     safe = {}
     for key, value in payload.items():
         lowered = str(key).lower()
-        if any(part in lowered for part in ("token", "access_key", "secret", "auth")):
+        # Signed media URLs are short-lived bearer-like links. Keep them only
+        # in the in-memory event handed to the optional STT worker, never in SQLite.
+        if any(part in lowered for part in ("token", "access_key", "secret", "auth", "link_", "url")):
             continue
         if isinstance(value, (str, int, float, bool)) or value is None:
             safe[key] = value
@@ -73,7 +75,7 @@ def _normalize_attachment(attachment: Any) -> dict:
             safe[key] = {
                 str(k): v for k, v in value.items()
                 if isinstance(v, (str, int, float, bool)) or v is None
-                if not any(part in str(k).lower() for part in ("token", "access_key", "secret", "auth"))
+                if not any(part in str(k).lower() for part in ("token", "access_key", "secret", "auth", "link_", "url"))
             }
     return {"type": kind, "metadata": safe}
 

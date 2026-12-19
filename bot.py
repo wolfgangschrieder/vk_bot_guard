@@ -21,6 +21,8 @@ import database as db
 import morning_content
 import chat_stats_export
 import astra_memory
+import astra_ai
+import astra_stt
 import weekly_lottery
 from poker.commands import PokerCommands
 from poker.storage import PokerStore
@@ -3017,6 +3019,8 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
     if not stripped.startswith("/"):
         return False
 
+    if astra_ai.handle_command(conn, from_id, stripped, command_message):
+        return True
     if handle_manual_premium_command(vk, conn, from_id, stripped, now):
         return True
     if handle_lottery_command(vk, conn, from_id, stripped, now):
@@ -3414,6 +3418,7 @@ def handle_new_message(vk, conn, message) -> None:
         with db._lock:
             astra_memory.archive(conn, message, peer_id)
             conn.commit()
+        astra_stt.schedule(message, peer_id, identity)
     db.store_inbox(conn, key, message)
     process_inbox(vk, conn)
 
