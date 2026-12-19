@@ -25,12 +25,16 @@ STAMP="$(date +%Y%m%d_%H%M%S)"
 BACKUP_DIR="backups/astra-predeploy-${STAMP}"
 mkdir -p "$BACKUP_DIR"
 
-restart_old_service() {
-  if ! systemctl is-active --quiet "$SERVICE"; then
+PREVIOUS_REF="$(git rev-parse HEAD)"
+DEPLOY_SUCCEEDED=0
+rollback_on_failure() {
+  if [[ "$DEPLOY_SUCCEEDED" != "1" ]]; then
+    echo "Deployment failed; restoring previous code revision $PREVIOUS_REF" >&2
+    git checkout --detach "$PREVIOUS_REF" || true
     systemctl start "$SERVICE" || true
   fi
 }
-trap restart_old_service EXIT
+trap rollback_on_failure EXIT
 
 echo "[1/7] Stopping ${SERVICE}"
 systemctl stop "$SERVICE"
@@ -90,6 +94,7 @@ echo "[7/7] Starting and checking ${SERVICE}"
 systemctl start "$SERVICE"
 systemctl is-active --quiet "$SERVICE"
 journalctl -u "$SERVICE" -n 30 --no-pager
+DEPLOY_SUCCEEDED=1
 trap - EXIT
 
 echo "ASTRA deployment completed. Database backups: $BACKUP_DIR"
