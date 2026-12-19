@@ -171,7 +171,7 @@ def _route_request(query: str) -> dict[str, Any]:
             "author_id": author_id if author_id and author_id > 0 else None,
             "reason": str(data.get("reason") or "")[:200],
         }
-    except (ValueError, TypeError, json.JSONDecodeError):
+    except Exception:
         # Conservative fallback: only obvious community-history requests touch the archive.
         lowered = query.casefold()
         archive_terms = ("в чате", "участник", "переписк", "обсуждал", "обсуждени",
