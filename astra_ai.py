@@ -108,7 +108,7 @@ def _parse_period(value: str) -> int | None:
 
 
 def _parse_target(value: str) -> int | None:
-    match = re.search(r"(?:\[id|@id)?(\d+)", str(value or ""))
+    match = re.search(r"(?:\[id|@id|id)(\d+)", str(value or ""), re.I)
     if not match:
         return None
     result = int(match.group(1))
