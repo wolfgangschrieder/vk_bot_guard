@@ -40,7 +40,13 @@ def _json(value) -> str:
         rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
     except (TypeError, ValueError):
         rendered = "{}"
-    return rendered[:MAX_JSON_CHARS]
+    if len(rendered) <= MAX_JSON_CHARS:
+        return rendered
+    # Preserve valid JSON even when a VK forward tree is unusually large.
+    return json.dumps(
+        {"truncated": True, "preview": rendered[:MAX_JSON_CHARS - 200]},
+        ensure_ascii=False, separators=(",", ":"),
+    )
 
 
 def _identity(message: Any) -> tuple[str, int, int]:
