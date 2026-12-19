@@ -148,7 +148,7 @@ def _route_request(query: str, history: list[dict[str, str]] | None = None) -> d
         "признаком архивного запроса.\n"
         "ПРЕДЫДУЩИЙ ДИАЛОГ (если есть): "
         + json.dumps((history or [])[-MAX_HISTORY_TURNS * 2:], ensure_ascii=False)[:5000]
-        + "\\nТЕКУЩИЙ ЗАПРОС: " + str(query)[:3000]
+        + "\nТЕКУЩИЙ ЗАПРОС: " + str(query)[:3000]
     )
     try:
         raw = _deepseek([
