@@ -81,19 +81,6 @@ HELP_TEXT = (
 
 
 
-HELP_TEXT = (
-    "🜂 ASTRA INTELLIGENCE\n\n"
-    "/астра анализ 24ч — анализ за сутки\n"
-    "/астра анализ 7д — анализ за неделю\n"
-    "/астра анализ 30д — анализ за месяц\n"
-    "/астра вопрос <вопрос> — ответ по истории чата\n"
-    "/астра участник id123 7д — анализ сообщений участника\n"
-    "/астра найти <фраза> — анализ обсуждения по теме\n"
-    "/астра статус — состояние архива и API\n"
-    "/астра помощь — эта справка\n\n"
-    "Ответы отправляются только администратору в личные сообщения."
-)
-
 
 def _enqueue_private(conn, user_id: int, message: str) -> None:
     text = str(message or "").strip()
@@ -427,56 +414,3 @@ def handle_command(conn, from_id: int, text: str, command_message=None) -> bool:
     return True
 
 
-
-    command = _parse_command(text)
-    if command is None:
-        return False
-    if int(from_id) not in config.ADMIN_IDS:
-        # Consume the command silently; ASTRA never responds publicly to non-admins.
-        return True
-    action = command["action"]
-    if action == "help":
-        _enqueue_private(conn, from_id, HELP_TEXT)
-        return True
-    if action == "invalid":
-        _enqueue_private(conn, from_id, command.get("message", HELP_TEXT))
-        return True
-    if action == "status":
-        stats = astra_memory.archive_stats(conn, config.CHAT_PEER_ID)
-        key_ready = bool(os.getenv("DEEPSEEK_API_KEY", "").strip())
-        stt_ready = bool(os.getenv("ASTRA_STT_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
-                         and (os.getenv("ASTRA_STT_API_KEY") or os.getenv("OPENAI_API_KEY")))
-        first = datetime.fromtimestamp(stats["first_at"], config.CHAT_TZ).strftime("%d.%m.%Y %H:%M") if stats["first_at"] else "нет данных"
-        status = (
-            "📊 СОСТОЯНИЕ ASTRA\n\n"
-            f"Сообщений в архиве: {stats['messages']}\n"
-            f"Участников: {stats['users']}\n"
-            f"Голосовых расшифровано: {stats['transcripts_done']}\n"
-            f"Ожидают расшифровки: {stats['transcripts_pending']}\n"
-            f"Первое сообщение: {first}\n"
-            f"DeepSeek API: {'подключён' if key_ready else 'не настроен'}\n"
-            f"Авто-расшифровка: {'включена' if stt_ready else 'выключена'}"
-        )
-        _enqueue_private(conn, from_id, status)
-        return True
-
-    with _ACTIVE_LOCK:
-        if from_id in _ACTIVE_ADMINS:
-            _enqueue_private(conn, from_id, "Астра уже выполняет твой предыдущий запрос. Дождись ответа.")
-            return True
-        _ACTIVE_ADMINS.add(from_id)
-
-    run_id = astra_memory.log_ai_run(
-        conn, config.CHAT_PEER_ID, from_id, str(command),
-        model=MODEL, prompt_version=PROMPT_VERSION,
-        status="queued", request={"action": action, "period": command.get("period"),
-                                  "query": command.get("query"), "author_id": command.get("author_id")},
-    )
-    conn.commit()
-    _enqueue_private(conn, from_id, "Запрос принят. Астра изучает архив и пришлёт результат сюда в личные сообщения.")
-    thread = threading.Thread(
-        target=_run_analysis, args=(run_id, int(from_id), command),
-        name=f"astra-ai-{run_id}", daemon=True,
-    )
-    thread.start()
-    return True
