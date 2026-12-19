@@ -42,6 +42,8 @@ def _voice_urls(message) -> list[tuple[int, str]]:
         if str(_get(attachment, "type", "") or "") != "audio_message":
             continue
         audio = _get(attachment, "audio_message", {}) or {}
+        if str(_get(audio, "transcript", "") or "").strip():
+            continue
         for key in ("link_mp3", "link_ogg"):
             url = str(_get(audio, key, "") or "").strip()
             if url:

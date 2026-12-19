@@ -152,6 +152,22 @@ def _format_context(rows: list[dict]) -> str:
             payload_extras.append("Расшифровка голосового: " + transcripts)
         if attachments:
             payload_extras.append("Вложения: " + ", ".join(attachments))
+        for field, label in (("reply_context_json", "Ответ на сообщение"),
+                             ("forwards_json", "Переслано")):
+            try:
+                raw = json.loads(row.get(field) or ("{}" if field == "reply_context_json" else "[]"))
+            except (TypeError, ValueError):
+                raw = {} if field == "reply_context_json" else []
+            items = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
+            snippets = []
+            for item in items[:5]:
+                if not isinstance(item, dict):
+                    continue
+                snippet = str(item.get("text") or "").strip()
+                if snippet:
+                    snippets.append(snippet[:700])
+            if snippets:
+                payload_extras.append(label + ": " + " | ".join(snippets))
         body = text or "[нет текста]"
         if payload_extras:
             body += " [" + "; ".join(payload_extras) + "]"
