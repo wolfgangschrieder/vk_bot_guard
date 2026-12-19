@@ -9,31 +9,59 @@ import astra_stt
 
 
 class AstraAiTests(unittest.TestCase):
-    def test_parse_admin_commands(self):
+    def test_parse_universal_command(self):
+        self.assertEqual(astra_ai._parse_command("/астра")["action"], "help")
+        self.assertEqual(
+            astra_ai._parse_command("/астра что происходит в чате?"),
+            {"action": "request", "query": "что происходит в чате?"},
+        )
+        self.assertEqual(
+            astra_ai._parse_command("/astra explain quantum physics")["query"],
+            "explain quantum physics",
+        )
+        self.assertEqual(
+            astra_ai._parse_command("/астра анализ 7д")["query"], "анализ 7д"
+        )
+
+    def test_help_alias_and_unrelated_commands(self):
         self.assertEqual(astra_ai._parse_command("/астра помощь")["action"], "help")
-        self.assertEqual(astra_ai._parse_command("/astra анализ 7д")["period"], 7 * 86400)
-        self.assertEqual(astra_ai._parse_command("/ai анализ 30д")["period"], 30 * 86400)
-        self.assertEqual(astra_ai._parse_command("/астра вопрос кто предложил встречу")["action"], "question")
-        self.assertEqual(astra_ai._parse_command("/астра найти шашлык")["action"], "topic")
-
-    def test_parse_participant_id_and_period(self):
-        parsed = astra_ai._parse_command("/астра участник id123 7д")
-        self.assertEqual(parsed["author_id"], 123)
-        self.assertEqual(parsed["period"], 7 * 86400)
-
-    def test_unrelated_commands_are_ignored(self):
         self.assertIsNone(astra_ai._parse_command("/профиль"))
         self.assertIsNone(astra_ai._parse_command("астра анализ 7д"))
+        self.assertIsNone(astra_ai._parse_command("/ai анализ 30д"))
+
+    def test_route_request_parses_model_json(self):
+        payload = {
+            "source": "archive",
+            "period_seconds": 604800,
+            "period_label": "7 дней",
+            "search_query": "новогодняя встреча",
+            "author_id": 123,
+            "reason": "вопрос об истории чата",
+        }
+        with patch.object(astra_ai, "_deepseek", return_value=json.dumps(payload)):
+            route = astra_ai._route_request("кто предложил новогоднюю встречу?")
+        self.assertEqual(route["source"], "archive")
+        self.assertEqual(route["period"], 7 * 86400)
+        self.assertEqual(route["author_id"], 123)
+        self.assertEqual(route["search_query"], "новогодняя встреча")
+
+    def test_route_fallback_keeps_general_questions_out_of_archive(self):
+        with patch.object(astra_ai, "_deepseek", side_effect=RuntimeError("offline")):
+            general = astra_ai._route_request("объясни квантовую физику")
+            archive = astra_ai._route_request("что обсуждали в чате?")
+        self.assertEqual(general["source"], "general")
+        self.assertEqual(archive["source"], "archive")
 
     def test_admin_help_is_sent_to_private_dm(self):
         conn = db.connect(":memory:")
         try:
             with patch.object(config, "ADMIN_IDS", {99}):
-                self.assertTrue(astra_ai.handle_command(conn, 99, "/астра помощь"))
+                self.assertTrue(astra_ai.handle_command(conn, 99, "/астра"))
             row = conn.execute("SELECT payload FROM outbox ORDER BY id DESC LIMIT 1").fetchone()
             payload = json.loads(row["payload"])
             self.assertEqual(payload["peer_id"], 99)
-            self.assertIn("/астра анализ 7д", payload["message"])
+            self.assertIn("/астра что происходит в чате?", payload["message"])
+            self.assertNotIn("/астра анализ 7д", payload["message"])
         finally:
             conn.close()
 
@@ -41,10 +69,17 @@ class AstraAiTests(unittest.TestCase):
         conn = db.connect(":memory:")
         try:
             with patch.object(config, "ADMIN_IDS", {99}):
-                self.assertTrue(astra_ai.handle_command(conn, 100, "/астра помощь"))
+                self.assertTrue(astra_ai.handle_command(conn, 100, "/астра привет"))
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
         finally:
             conn.close()
+
+    def test_dialogue_history_is_bounded_and_expires(self):
+        with patch.object(astra_ai.time, "time", return_value=1000):
+            astra_ai._remember_turn(777, "первый вопрос", "первый ответ")
+        self.assertEqual(len(astra_ai._get_admin_history(777)), 2)
+        with patch.object(astra_ai.time, "time", return_value=1000 + astra_ai.HISTORY_TTL_SECONDS + 1):
+            self.assertEqual(astra_ai._get_admin_history(777), [])
 
     def test_voice_url_allowlist(self):
         self.assertTrue(astra_stt._allowed_audio_url("https://cs1.vk.com/audio.ogg"))
