@@ -20,6 +20,9 @@ import config
 import database as db
 import morning_content
 import chat_stats_export
+import astra_memory
+import astra_ai
+import astra_stt
 import weekly_lottery
 from poker.commands import PokerCommands
 from poker.storage import PokerStore
@@ -731,10 +734,10 @@ def publish_donut_promo(vk, peer_id: int | None = None) -> int:
 def publish_chat_ad(vk, peer_id: int | None = None) -> int:
     message = (
         "🔥 За обычным чатом стоит большая работа: разработка бота, новые функции, игровые механики, "
-        "рейтинги, мероприятия и развитие сообщества.\\n\\n"
+        "рейтинги, мероприятия и развитие сообщества.\n\n"
         "Мы хотим сделать чат местом, в котором интересно не только знакомиться, но и проводить время, "
-        "участвовать в жизни сообщества и создавать собственные истории.\\n\\n"
-        "Если тебе нравится то, что мы делаем, — поддержи проект.\\n\\n"
+        "участвовать в жизни сообщества и создавать собственные истории.\n\n"
+        "Если тебе нравится то, что мы делаем, — поддержи проект.\n\n"
         "Каждый донат помогает двигаться дальше."
     )
     return send_bot_message(vk, message, peer_id=peer_id, keyboard=chat_donation_keyboard())
@@ -3016,6 +3019,8 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
     if not stripped.startswith("/"):
         return False
 
+    if astra_ai.handle_command(conn, from_id, stripped, command_message):
+        return True
     if handle_manual_premium_command(vk, conn, from_id, stripped, now):
         return True
     if handle_lottery_command(vk, conn, from_id, stripped, now):
@@ -3406,6 +3411,14 @@ def handle_new_message(vk, conn, message) -> None:
         identity = f"missing:{uuid.uuid4().hex}"
         log.error("Сообщение без id/cmid: peer=%s", peer_id)
     key = f"message:{peer_id}:{identity}"
+    if peer_id == config.CHAT_PEER_ID:
+        # Archive the original incoming event before moderation/command processing.
+        # Tests and a few legacy call sites may pass a plain sqlite3 connection
+        # that already has an open transaction; do not start a nested transaction.
+        with db._lock:
+            astra_memory.archive(conn, message, peer_id)
+            conn.commit()
+        astra_stt.schedule(message, peer_id, identity)
     db.store_inbox(conn, key, message)
     process_inbox(vk, conn)
 
