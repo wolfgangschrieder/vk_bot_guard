@@ -80,6 +80,23 @@ class AstraAiTests(unittest.TestCase):
             self.assertEqual(len(astra_ai._get_admin_history(777)), 2)
         with patch.object(astra_ai.time, "time", return_value=1000 + astra_ai.HISTORY_TTL_SECONDS + 1):
             self.assertEqual(astra_ai._get_admin_history(777), [])
+            astra_ai._remember_turn(777, "новый вопрос", "новый ответ")
+            history = astra_ai._get_admin_history(777)
+        self.assertEqual(len(history), 2)
+        self.assertEqual(history[0]["content"], "новый вопрос")
+
+    def test_router_receives_followup_dialogue_context(self):
+        payload = {"source": "archive", "period_seconds": 86400,
+                   "period_label": "сегодня", "search_query": "встреча",
+                   "author_id": None, "reason": "уточнение"}
+        with patch.object(astra_ai, "_deepseek", return_value=json.dumps(payload)) as mocked:
+            astra_ai._route_request("а кто именно?", [
+                {"role": "user", "content": "кто предложил встречу?"},
+                {"role": "assistant", "content": "В архиве есть обсуждение встречи."},
+            ])
+        router_prompt = mocked.call_args.args[0][1]["content"]
+        self.assertIn("кто предложил встречу?", router_prompt)
+        self.assertIn("а кто именно?", router_prompt)
 
     def test_voice_url_allowlist(self):
         self.assertTrue(astra_stt._allowed_audio_url("https://cs1.vk.com/audio.ogg"))
