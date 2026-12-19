@@ -203,3 +203,37 @@ Poker runs in a separate VK conversation when `POKER_CHAT_PEER_ID` is set. Acces
 - Private hole cards are sent to players via VK DMs; everyone must permit messages from the community. Turn timeout is 90 seconds. Game state and durable message outboxes remain in `poker.db`.
 
 **Deployment:** stop the service, back up both `moderator.db` and `poker.db` (including any SQLite WAL files), pull `feature/donut-premium`, set `POKER_CHAT_PEER_ID` in `.env`, restart and check `journalctl -u vk-bot-guard -n 100 --no-pager`. Verify premium and non-premium accounts in a real VK room, including a premium expiration/unmute, an admin refill, a two-player hand, and a restart. No real-money wagering or cash-out is supported.
+
+
+## ASTRA MEMORY — архив контекста сообщества
+
+ASTRA MEMORY сохраняет входящие сообщения социальной беседы в той же SQLite-базе `moderator.db`. Это отдельный слой данных: он не изменяет текущую статистику, модерацию, Premium, лотерею или Poker.
+
+### Что архивируется
+
+- текст, автор, время, VK message ID и conversation message ID;
+- ответы: ID и доступный VK-контекст исходного сообщения;
+- пересланные сообщения (автор, дата, текст, вложения и вложенные пересылки);
+- структурированные метаданные вложений;
+- встроенная VK расшифровка голосового сообщения, если VK включил её в событие;
+- служебная JSON-структура нормализованного события для последующего анализа.
+
+Голосовые без готового transcript получают статус `pending` в таблице `astra_transcripts`. Само наличие записи не означает, что аудиофайл уже скачан или расшифрован: для автоматического STT потребуется отдельный worker и доступный VK URL аудио. В этой версии сохраняется transcript, который VK уже передал в Long Poll.
+
+### Таблицы
+
+- `astra_messages` — архив сообщений;
+- `astra_users` — наблюдаемые участники и счётчики;
+- `astra_transcripts` — состояние и текст расшифровки;
+- `astra_memory_notes` — проверяемые контекстные заметки;
+- `astra_ai_runs` — журнал будущих обращений к аналитической модели.
+
+Для поиска используется SQLite FTS5, если она доступна в сборке SQLite; предусмотрен fallback на `LIKE`. Архив не удаляется по 90-дневному сроку: очистка не выполняется автоматически. Доступ к архиву пока предназначен для внутренних функций бота; административные AI-команды подключаются отдельным этапом.
+
+### Ограничения полноты
+
+Архивируются только события, фактически полученные Long Poll после установки этой версии. Сообщения, отправленные до установки или во время полного отключения бота, автоматически не восстанавливаются. Содержимое медиафайлов не скачивается в базу: сохраняются тип и доступные метаданные. События редактирования/удаления VK не гарантированно доставляются как отдельные Long Poll события и не трактуются как полный аудит изменений.
+
+### Проверка
+
+Новый модуль покрывается тестами `tests/test_astra_memory.py`. При старте `database.connect()` создаёт таблицы ASTRA MEMORY без повышения основной версии миграций и без удаления пользовательских таблиц.

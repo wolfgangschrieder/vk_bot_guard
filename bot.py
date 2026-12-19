@@ -20,6 +20,7 @@ import config
 import database as db
 import morning_content
 import chat_stats_export
+import astra_memory
 import weekly_lottery
 from poker.commands import PokerCommands
 from poker.storage import PokerStore
@@ -3406,6 +3407,11 @@ def handle_new_message(vk, conn, message) -> None:
         identity = f"missing:{uuid.uuid4().hex}"
         log.error("Сообщение без id/cmid: peer=%s", peer_id)
     key = f"message:{peer_id}:{identity}"
+    if peer_id == config.CHAT_PEER_ID:
+        # Archive the original incoming event before moderation/command processing.
+        # The archive is independent from inbox retention and deduplicates VK retries.
+        with db.atomic(conn):
+            astra_memory.archive(conn, message, peer_id)
     db.store_inbox(conn, key, message)
     process_inbox(vk, conn)
 

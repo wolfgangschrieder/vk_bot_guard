@@ -1,0 +1,506 @@
+"""ASTRA MEMORY: durable, context-oriented archive for VK social conversations.
+
+The module deliberately stores normalized message context rather than media files.
+It is independent from the bot's moderation/inbox retention and can be queried by
+future ASTRA/DeepSeek controllers.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from typing import Any, Iterable
+
+log = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 1
+MAX_FORWARD_DEPTH = 5
+MAX_JSON_CHARS = 200_000
+
+
+def _get(obj: Any, key: str, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    try:
+        return obj.get(key, default)
+    except Exception:
+        return getattr(obj, key, default)
+
+
+def _as_int(value, default=0) -> int:
+    try:
+        return int(value or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _json(value) -> str:
+    try:
+        rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        rendered = "{}"
+    return rendered[:MAX_JSON_CHARS]
+
+
+def _identity(message: Any) -> tuple[str, int, int]:
+    message_id = _as_int(_get(message, "id"))
+    cmid = _as_int(_get(message, "conversation_message_id"))
+    if message_id:
+        return f"id:{message_id}", message_id, cmid
+    if cmid:
+        return f"cmid:{cmid}", message_id, cmid
+    return "", message_id, cmid
+
+
+def _normalize_attachment(attachment: Any) -> dict:
+    kind = str(_get(attachment, "type", "") or "")
+    payload = _get(attachment, kind, {}) if kind else {}
+    if not isinstance(payload, dict):
+        try:
+            payload = dict(payload)
+        except Exception:
+            payload = {}
+    # Keep metadata useful for context, but do not copy binary content or tokens.
+    safe = {}
+    for key, value in payload.items():
+        lowered = str(key).lower()
+        if any(part in lowered for part in ("token", "access_key", "secret", "auth")):
+            continue
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            safe[key] = value
+        elif isinstance(value, dict):
+            safe[key] = {
+                str(k): v for k, v in value.items()
+                if isinstance(v, (str, int, float, bool)) or v is None
+                if not any(part in str(k).lower() for part in ("token", "access_key", "secret", "auth"))
+            }
+    return {"type": kind, "metadata": safe}
+
+
+def _normalize_message(message: Any, depth: int = 0) -> dict:
+    attachments = _get(message, "attachments", []) or []
+    forwards = _get(message, "fwd_messages", []) or _get(message, "forwarded_messages", []) or []
+    reply = _get(message, "reply_message", {}) or {}
+    normalized = {
+        "id": _as_int(_get(message, "id")),
+        "cmid": _as_int(_get(message, "conversation_message_id")),
+        "from_id": _as_int(_get(message, "from_id")),
+        "date": _as_int(_get(message, "date")),
+        "text": str(_get(message, "text", "") or ""),
+        "attachments": [_normalize_attachment(item) for item in attachments],
+    }
+    if reply:
+        normalized["reply"] = _normalize_message(reply, depth + 1) if depth < MAX_FORWARD_DEPTH else {
+            "id": _as_int(_get(reply, "id")),
+            "cmid": _as_int(_get(reply, "conversation_message_id")),
+            "from_id": _as_int(_get(reply, "from_id")),
+            "text": str(_get(reply, "text", "") or ""),
+        }
+    if forwards and depth < MAX_FORWARD_DEPTH:
+        normalized["forwards"] = [_normalize_message(item, depth + 1) for item in forwards]
+    elif forwards:
+        normalized["forwards"] = [{"truncated": True, "count": len(forwards)}]
+    return normalized
+
+
+def _voice_transcripts(attachments: Iterable[Any]) -> list[dict]:
+    found = []
+    for index, attachment in enumerate(attachments or []):
+        if str(_get(attachment, "type", "") or "") != "audio_message":
+            continue
+        payload = _get(attachment, "audio_message", {}) or {}
+        transcript = str(_get(payload, "transcript", "") or "").strip()
+        found.append({
+            "attachment_index": index,
+            "transcript": transcript,
+            "status": "done" if transcript else "pending",
+            "provider": "vk" if transcript else None,
+        })
+    return found
+
+
+def ensure_schema(conn) -> None:
+    """Create ASTRA tables idempotently; does not touch the main migration version."""
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS astra_schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS astra_users (
+            peer_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            first_seen_at INTEGER NOT NULL,
+            last_seen_at INTEGER NOT NULL,
+            message_count INTEGER NOT NULL DEFAULT 0,
+            display_name TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(peer_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS astra_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            peer_id INTEGER NOT NULL,
+            identity TEXT NOT NULL,
+            vk_message_id INTEGER,
+            cmid INTEGER,
+            author_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            text TEXT NOT NULL DEFAULT '',
+            reply_to_id INTEGER,
+            reply_context_json TEXT NOT NULL DEFAULT '{}',
+            forwards_json TEXT NOT NULL DEFAULT '[]',
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            archived_at INTEGER NOT NULL,
+            UNIQUE(peer_id, identity)
+        );
+        CREATE INDEX IF NOT EXISTS idx_astra_messages_peer_time
+            ON astra_messages(peer_id, created_at, id);
+        CREATE INDEX IF NOT EXISTS idx_astra_messages_author_time
+            ON astra_messages(peer_id, author_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_astra_messages_reply
+            ON astra_messages(peer_id, reply_to_id);
+        CREATE TABLE IF NOT EXISTS astra_transcripts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            peer_id INTEGER NOT NULL,
+            message_identity TEXT NOT NULL,
+            attachment_index INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            transcript TEXT NOT NULL DEFAULT '',
+            provider TEXT NOT NULL DEFAULT '',
+            language TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(peer_id, message_identity, attachment_index)
+        );
+        CREATE INDEX IF NOT EXISTS idx_astra_transcripts_status
+            ON astra_transcripts(status, updated_at);
+        CREATE TABLE IF NOT EXISTS astra_memory_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            peer_id INTEGER NOT NULL,
+            topic TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL,
+            source_message_ids_json TEXT NOT NULL DEFAULT '[]',
+            confidence REAL NOT NULL DEFAULT 0.0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX IF NOT EXISTS idx_astra_memory_notes_topic
+            ON astra_memory_notes(peer_id, topic, is_active);
+        CREATE TABLE IF NOT EXISTS astra_ai_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            peer_id INTEGER NOT NULL,
+            requested_by INTEGER NOT NULL,
+            command TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            prompt_version TEXT NOT NULL DEFAULT '',
+            context_count INTEGER NOT NULL DEFAULT 0,
+            context_from INTEGER,
+            context_to INTEGER,
+            status TEXT NOT NULL DEFAULT 'queued',
+            request_json TEXT NOT NULL DEFAULT '{}',
+            response_text TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            completed_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_astra_ai_runs_created
+            ON astra_ai_runs(peer_id, created_at);
+    """)
+    try:
+        conn.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS astra_messages_fts
+            USING fts5(text, content='astra_messages', content_rowid='id')
+        """)
+        conn.executescript("""
+            CREATE TRIGGER IF NOT EXISTS astra_messages_ai AFTER INSERT ON astra_messages BEGIN
+                INSERT INTO astra_messages_fts(rowid, text) VALUES (new.id, new.text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS astra_messages_ad AFTER DELETE ON astra_messages BEGIN
+                INSERT INTO astra_messages_fts(astra_messages_fts, rowid, text)
+                VALUES ('delete', old.id, old.text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS astra_messages_au AFTER UPDATE OF text ON astra_messages BEGIN
+                INSERT INTO astra_messages_fts(astra_messages_fts, rowid, text)
+                VALUES ('delete', old.id, old.text);
+                INSERT INTO astra_messages_fts(rowid, text) VALUES (new.id, new.text);
+            END;
+        """)
+    except Exception as exc:
+        # LIKE-based search remains available on SQLite builds without FTS5.
+        log.info("ASTRA MEMORY: FTS5 unavailable; using LIKE search: %s", exc)
+    conn.execute(
+        "INSERT OR IGNORE INTO astra_schema_migrations(version, applied_at) VALUES (?, ?)",
+        (SCHEMA_VERSION, int(time.time())),
+    )
+
+
+def archive(conn, message: Any, peer_id: int) -> bool:
+    """Archive one incoming VK message. Returns False for non-user/unidentifiable events."""
+    author_id = _as_int(_get(message, "from_id"))
+    if author_id <= 0 or _get(message, "out", 0) or _get(message, "action"):
+        return False
+    identity, message_id, cmid = _identity(message)
+    if not identity:
+        log.warning("ASTRA MEMORY: skipped event without message_id/cmid peer=%s", peer_id)
+        return False
+
+    created_at = _as_int(_get(message, "date"), int(time.time()))
+    normalized = _normalize_message(message)
+    reply = _get(message, "reply_message", {}) or {}
+    reply_id = _as_int(_get(reply, "conversation_message_id")) or _as_int(_get(reply, "id")) or None
+    reply_json = _json(normalized.get("reply", {}))
+    forwards_json = _json(normalized.get("forwards", []))
+    attachments_json = _json(normalized.get("attachments", []))
+    payload_json = _json(normalized)
+    text_value = str(_get(message, "text", "") or "")
+    now = int(time.time())
+
+    conn.execute("""
+        INSERT INTO astra_messages(
+            peer_id, identity, vk_message_id, cmid, author_id, created_at, text,
+            reply_to_id, reply_context_json, forwards_json, attachments_json,
+            payload_json, archived_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(peer_id, identity) DO NOTHING
+    """, (
+        int(peer_id), identity, message_id or None, cmid or None, author_id,
+        created_at, text_value, reply_id, reply_json, forwards_json,
+        attachments_json, payload_json, now,
+    ))
+    inserted = conn.execute("SELECT changes()").fetchone()[0] == 1
+    if not inserted:
+        # Long Poll retries and duplicate delivery must not inflate user activity.
+        conn.execute("""
+            UPDATE astra_messages SET
+                vk_message_id=COALESCE(?, vk_message_id),
+                cmid=COALESCE(?, cmid),
+                text=CASE WHEN ? != '' THEN ? ELSE text END,
+                reply_to_id=COALESCE(?, reply_to_id),
+                reply_context_json=CASE WHEN ? != '{}' THEN ? ELSE reply_context_json END,
+                forwards_json=CASE WHEN ? != '[]' THEN ? ELSE forwards_json END,
+                attachments_json=CASE WHEN ? != '[]' THEN ? ELSE attachments_json END,
+                payload_json=?
+            WHERE peer_id=? AND identity=?
+        """, (
+            message_id or None, cmid or None, text_value, text_value, reply_id,
+            reply_json, reply_json, forwards_json, forwards_json,
+            attachments_json, attachments_json, payload_json, int(peer_id), identity,
+        ))
+
+    if inserted:
+        conn.execute("""
+        INSERT INTO astra_users(peer_id, user_id, first_seen_at, last_seen_at, message_count)
+        VALUES (?, ?, ?, ?, 1)
+        ON CONFLICT(peer_id, user_id) DO UPDATE SET
+            first_seen_at=MIN(astra_users.first_seen_at, excluded.first_seen_at),
+            last_seen_at=MAX(astra_users.last_seen_at, excluded.last_seen_at),
+            message_count=astra_users.message_count + 1
+    """, (int(peer_id), author_id, created_at, created_at))
+
+    for item in _voice_transcripts(_get(message, "attachments", []) or []):
+        conn.execute("""
+            INSERT INTO astra_transcripts(
+                peer_id, message_identity, attachment_index, status, transcript,
+                provider, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(peer_id, message_identity, attachment_index) DO UPDATE SET
+                status=CASE WHEN excluded.transcript != '' THEN 'done' ELSE astra_transcripts.status END,
+                transcript=CASE WHEN excluded.transcript != '' THEN excluded.transcript ELSE astra_transcripts.transcript END,
+                provider=CASE WHEN excluded.provider != '' THEN excluded.provider ELSE astra_transcripts.provider END,
+                updated_at=excluded.updated_at
+        """, (
+            int(peer_id), identity, item["attachment_index"], item["status"],
+            item["transcript"], item["provider"] or "", created_at, now,
+        ))
+    return True
+
+
+def set_user_name(conn, peer_id: int, user_id: int, display_name: str) -> None:
+    conn.execute(
+        "UPDATE astra_users SET display_name=? WHERE peer_id=? AND user_id=?",
+        (str(display_name or "")[:200], int(peer_id), int(user_id)),
+    )
+
+
+def save_transcript(conn, peer_id: int, identity: str, attachment_index: int,
+                    transcript: str, provider: str, language: str = "") -> None:
+    now = int(time.time())
+    conn.execute("""
+        INSERT INTO astra_transcripts(
+            peer_id, message_identity, attachment_index, status, transcript,
+            provider, language, created_at, updated_at
+        ) VALUES (?, ?, ?, 'done', ?, ?, ?, ?, ?)
+        ON CONFLICT(peer_id, message_identity, attachment_index) DO UPDATE SET
+            status='done', transcript=excluded.transcript, provider=excluded.provider,
+            language=excluded.language, error='', updated_at=excluded.updated_at
+    """, (int(peer_id), identity, int(attachment_index), str(transcript or ""),
+          str(provider or ""), str(language or ""), now, now))
+
+
+def search_messages(conn, peer_id: int, query: str, limit: int = 50,
+                    start_at: int | None = None, end_at: int | None = None,
+                    author_id: int | None = None) -> list[dict]:
+    """Search exact terms using FTS5, falling back to LIKE; always scoped to one chat."""
+    query = str(query or "").strip()
+    if not query:
+        return []
+    limit = max(1, min(int(limit), 200))
+    clauses = ["m.peer_id=?"]
+    params: list[Any] = [int(peer_id)]
+    if start_at is not None:
+        clauses.append("m.created_at>=?")
+        params.append(int(start_at))
+    if end_at is not None:
+        clauses.append("m.created_at<?")
+        params.append(int(end_at))
+    if author_id is not None:
+        clauses.append("m.author_id=?")
+        params.append(int(author_id))
+    where = " AND ".join(clauses)
+    words = [w for w in re.findall(r"[\\w-]+", query, flags=re.UNICODE) if w]
+    if not words:
+        return []
+    match_query = " AND ".join('"' + word.replace('"', '""') + '"' for word in words)
+    try:
+        rows = conn.execute(f"""
+            SELECT m.* FROM astra_messages_fts f
+            JOIN astra_messages m ON m.id=f.rowid
+            WHERE astra_messages_fts MATCH ? AND {where}
+            ORDER BY m.created_at DESC, m.id DESC LIMIT ?
+        """, (match_query, *params, limit)).fetchall()
+    except Exception:
+        like_clauses = " AND ".join(["m.text LIKE ?"] * len(words))
+        rows = conn.execute(f"""
+            SELECT m.* FROM astra_messages m
+            WHERE {where} AND {like_clauses}
+            ORDER BY m.created_at DESC, m.id DESC LIMIT ?
+        """, (*params, *[f"%{word}%" for word in words], limit)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_recent_context(conn, peer_id: int, limit: int = 100,
+                       start_at: int | None = None, end_at: int | None = None,
+                       author_id: int | None = None) -> list[dict]:
+    limit = max(1, min(int(limit), 500))
+    clauses = ["m.peer_id=?"]
+    params: list[Any] = [int(peer_id)]
+    if start_at is not None:
+        clauses.append("m.created_at>=?")
+        params.append(int(start_at))
+    if end_at is not None:
+        clauses.append("m.created_at<?")
+        params.append(int(end_at))
+    if author_id is not None:
+        clauses.append("m.author_id=?")
+        params.append(int(author_id))
+    rows = conn.execute(f"""
+        SELECT m.*, u.display_name,
+               GROUP_CONCAT(t.transcript, char(10)) AS transcripts
+        FROM astra_messages m
+        LEFT JOIN astra_users u ON u.peer_id=m.peer_id AND u.user_id=m.author_id
+        LEFT JOIN astra_transcripts t
+          ON t.peer_id=m.peer_id AND t.message_identity=m.identity AND t.status='done'
+        WHERE {" AND ".join(clauses)}
+        GROUP BY m.id
+        ORDER BY m.created_at DESC, m.id DESC LIMIT ?
+    """, (*params, limit)).fetchall()
+    result = []
+    for row in reversed(rows):
+        item = dict(row)
+        item["transcripts"] = item.get("transcripts") or ""
+        result.append(item)
+    return result
+
+
+def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
+                  start_at: int | None = None, end_at: int | None = None,
+                  author_id: int | None = None) -> list[dict]:
+    """Return query-relevant messages; recent context is used when query is empty."""
+    if query and query.strip():
+        rows = search_messages(conn, peer_id, query, limit, start_at, end_at, author_id)
+        # Add nearby context around matches so replies and conversational tone survive.
+        ids = [row["id"] for row in rows]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        neighbors = conn.execute(f"""
+            SELECT DISTINCT m.* FROM astra_messages m
+            WHERE m.peer_id=? AND (
+                m.id IN ({placeholders}) OR
+                m.id IN (
+                    SELECT n.id FROM astra_messages n
+                    WHERE n.peer_id=m.peer_id AND n.created_at BETWEEN
+                        (SELECT MAX(x.created_at)-300 FROM astra_messages x WHERE x.id IN ({placeholders}))
+                        AND
+                        (SELECT MIN(x.created_at)+300 FROM astra_messages x WHERE x.id IN ({placeholders}))
+                )
+            )
+            ORDER BY m.created_at DESC LIMIT ?
+        """, (int(peer_id), *ids, *ids, *ids, min(200, limit * 2))).fetchall()
+        # Merge selected matches and their nearby records, preserving chronological order.
+        by_id = {row["id"]: dict(row) for row in rows}
+        by_id.update({row["id"]: dict(row) for row in neighbors})
+        selected = sorted(by_id.values(), key=lambda item: (item["created_at"], item["id"]))
+        return selected[-min(200, limit * 2):]
+    return get_recent_context(conn, peer_id, limit, start_at, end_at, author_id)
+
+
+def add_memory_note(conn, peer_id: int, topic: str, note: str,
+                    source_message_ids: Iterable[int] = (), confidence: float = 0.0) -> int:
+    now = int(time.time())
+    cursor = conn.execute("""
+        INSERT INTO astra_memory_notes(
+            peer_id, topic, note, source_message_ids_json, confidence, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (int(peer_id), str(topic or "")[:200], str(note or "")[:10000],
+          _json([int(value) for value in source_message_ids]), max(0.0, min(1.0, float(confidence))),
+          now, now))
+    return int(cursor.lastrowid)
+
+
+def log_ai_run(conn, peer_id: int, requested_by: int, command: str,
+               model: str = "", prompt_version: str = "", context_count: int = 0,
+               context_from: int | None = None, context_to: int | None = None,
+               status: str = "queued", request: dict | None = None,
+               response_text: str = "", error: str = "") -> int:
+    now = int(time.time())
+    cursor = conn.execute("""
+        INSERT INTO astra_ai_runs(
+            peer_id, requested_by, command, model, prompt_version, context_count,
+            context_from, context_to, status, request_json, response_text, error, created_at,
+            completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (int(peer_id), int(requested_by), str(command or "")[:500],
+          str(model or "")[:100], str(prompt_version or "")[:100], int(context_count),
+          context_from, context_to, str(status or "queued"), _json(request or {}),
+          str(response_text or ""), str(error or "")[:2000], now,
+          now if status in {"done", "failed"} else None))
+    return int(cursor.lastrowid)
+
+
+def archive_stats(conn, peer_id: int) -> dict:
+    messages = conn.execute(
+        "SELECT COUNT(*) AS n, MIN(created_at) AS first_at, MAX(created_at) AS last_at FROM astra_messages WHERE peer_id=?",
+        (int(peer_id),),
+    ).fetchone()
+    users = conn.execute(
+        "SELECT COUNT(*) FROM astra_users WHERE peer_id=?", (int(peer_id),)
+    ).fetchone()[0]
+    transcripts = conn.execute(
+        "SELECT COUNT(*) FROM astra_transcripts WHERE peer_id=? AND status='done'",
+        (int(peer_id),),
+    ).fetchone()[0]
+    pending = conn.execute(
+        "SELECT COUNT(*) FROM astra_transcripts WHERE peer_id=? AND status='pending'",
+        (int(peer_id),),
+    ).fetchone()[0]
+    return {
+        "messages": int(messages["n"] or 0),
+        "users": int(users or 0),
+        "transcripts_done": int(transcripts or 0),
+        "transcripts_pending": int(pending or 0),
+        "first_at": messages["first_at"],
+        "last_at": messages["last_at"],
+    }
