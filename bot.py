@@ -3409,9 +3409,11 @@ def handle_new_message(vk, conn, message) -> None:
     key = f"message:{peer_id}:{identity}"
     if peer_id == config.CHAT_PEER_ID:
         # Archive the original incoming event before moderation/command processing.
-        # The archive is independent from inbox retention and deduplicates VK retries.
-        with db.atomic(conn):
+        # Tests and a few legacy call sites may pass a plain sqlite3 connection
+        # that already has an open transaction; do not start a nested transaction.
+        with db._lock:
             astra_memory.archive(conn, message, peer_id)
+            conn.commit()
     db.store_inbox(conn, key, message)
     process_inbox(vk, conn)
 
