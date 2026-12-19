@@ -507,9 +507,11 @@ class BotTests(unittest.TestCase):
         bot.handle_new_message(self.vk, self.conn, self.message('/реклама', uid=99))
         payload = self.queued('send')[0]
         self.assertEqual(payload['peer_id'], config.CHAT_PEER_ID)
-        self.assertIn('Добро пожаловать в @vlgchat!', payload['message'])
-        self.assertIn('поддержи @vlgchat донатом', payload['message'])
+        self.assertIn('За обычным чатом стоит большая работа', payload['message'])
+        self.assertIn('поддержи проект', payload['message'])
+        self.assertIn('Каждый донат помогает двигаться дальше.', payload['message'])
         self.assertNotIn('расширенные возможности', payload['message'])
+        self.assertIn('\n\n', payload['message'])
         action = payload['keyboard']['buttons'][0][0]['action']
         self.assertEqual(action, {
             'type': 'open_link',
