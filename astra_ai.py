@@ -108,7 +108,7 @@ def _parse_period(value: str) -> int | None:
 
 
 def _parse_target(value: str) -> int | None:
-    match = re.search(r"(?:\\[id|@id)?(\\d+)", str(value or ""))
+    match = re.search(r"(?:\[id|@id)?(\d+)", str(value or ""))
     if not match:
         return None
     result = int(match.group(1))
@@ -116,7 +116,7 @@ def _parse_target(value: str) -> int | None:
 
 
 def _parse_command(text: str) -> dict[str, Any] | None:
-    match = re.match(r"^/(?:астра|astra)(?:@\\w+)?(?:\\s+(.*))?$",
+    match = re.match(r"^/(?:астра|astra)(?:@\w+)?(?:\s+(.*))?$",
                      str(text or "").strip(), re.I | re.S)
     if not match:
         return None
@@ -152,7 +152,7 @@ def _route_request(query: str) -> dict[str, Any]:
         {"role": "user", "content": prompt},
     ])
     try:
-        match = re.search(r"\\{.*\\}", raw, re.S)
+        match = re.search(r"\{.*\}", raw, re.S)
         data = json.loads(match.group(0) if match else raw)
         source = data.get("source")
         if source not in {"general", "archive", "both"}:
