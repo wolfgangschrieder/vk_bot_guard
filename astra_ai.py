@@ -128,7 +128,7 @@ def _parse_command(text: str) -> dict[str, Any] | None:
     return {"action": "request", "query": query}
 
 
-def _route_request(query: str) -> dict[str, Any]:
+def _route_request(query: str, history: list[dict[str, str]] | None = None) -> dict[str, Any]:
     """Ask the model whether community archive data is required for this request."""
     prompt = (
         "Определи, нужны ли для ответа архивные сообщения конкретного VK-сообщества. "
@@ -145,7 +145,10 @@ def _route_request(query: str) -> dict[str, Any]:
         "быть коротким запросом для полнотекстового поиска; если нужен общий "
         "срез без конкретной темы, оставь пустую строку. Если указан VK ID, "
         "верни числовой author_id. Не считай слово «чат» само по себе достаточным "
-        "признаком архивного запроса.\nЗАПРОС: " + str(query)[:3000]
+        "признаком архивного запроса.\n"
+        "ПРЕДЫДУЩИЙ ДИАЛОГ (если есть): "
+        + json.dumps((history or [])[-MAX_HISTORY_TURNS * 2:], ensure_ascii=False)[:5000]
+        + "\\nТЕКУЩИЙ ЗАПРОС: " + str(query)[:3000]
     )
     try:
         raw = _deepseek([
@@ -197,6 +200,8 @@ def _remember_turn(admin_id: int, query: str, answer: str) -> None:
     now = str(time.time())
     with _HISTORY_LOCK:
         history = _ADMIN_HISTORY.setdefault(int(admin_id), [])
+        if history and time.time() - float(history[-1].get("_at", "0")) > HISTORY_TTL_SECONDS:
+            history = []
         history.extend([
             {"role": "user", "content": str(query)[:3000], "_at": now},
             {"role": "assistant", "content": str(answer)[:3500], "_at": now},
@@ -307,7 +312,8 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
     try:
         conn = db.connect()
         query = str(command.get("query") or "").strip()
-        route = _route_request(query)
+        history = _get_admin_history(requested_by)
+        route = _route_request(query, history)
         archive_rows: list[dict] = []
         archive_note = ""
         if route["source"] in {"archive", "both"}:
@@ -347,7 +353,6 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
                     "сообщи администратору, что данных недостаточно."
                 )
 
-        history = _get_admin_history(requested_by)
         user_content = (
             f"Запрос администратора: {query}\n\n"
             f"Маршрут источников: {route['source']}. "
