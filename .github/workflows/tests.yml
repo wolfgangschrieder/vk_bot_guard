@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "feature/weekly-lottery-20261208"]
   pull_request:
 
 jobs:
@@ -21,3 +21,20 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -s tests -v
+
+  astra:
+    runs-on: ubuntu-latest
+    env:
+      VK_TOKEN: test-token-no-network
+      GROUP_ID: "1"
+      CHAT_PEER_ID: "2000000002"
+      MODERATION_CHAT_PEER_ID: "2000000001"
+      CHAT_TIMEZONE: Europe/Moscow
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: bash -n scripts/deploy_astra.sh
+      - run: python -m unittest discover -s tests -p "test_astra*.py" -v

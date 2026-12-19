@@ -20,6 +20,10 @@ import config
 import database as db
 import morning_content
 import chat_stats_export
+import astra_memory
+import astra_ai
+import astra_stt
+import weekly_lottery
 from poker.commands import PokerCommands
 from poker.storage import PokerStore
 from poker.private_cards import VkPrivateCards
@@ -729,12 +733,12 @@ def publish_donut_promo(vk, peer_id: int | None = None) -> int:
 
 def publish_chat_ad(vk, peer_id: int | None = None) -> int:
     message = (
-        "🌟 Добро пожаловать в @vlgchat!\\n\\n"
-        "Здесь знакомятся, общаются и вместе создают истории чата. Профили, рейтинги, "
-        "характеристики, Герои дня и другие механики помогают сделать общение живее.\\n\\n"
-        "Мы развиваем проект для всего сообщества. Если тебе нравится чат и хочется помочь ему расти — "
-        "поддержи @vlgchat донатом 💛\\n\\n"
-        "Спасибо каждому, кто делает это место живым!"
+        "🔥 За обычным чатом стоит большая работа: разработка бота, новые функции, игровые механики, "
+        "рейтинги, мероприятия и развитие сообщества.\n\n"
+        "Мы хотим сделать чат местом, в котором интересно не только знакомиться, но и проводить время, "
+        "участвовать в жизни сообщества и создавать собственные истории.\n\n"
+        "Если тебе нравится то, что мы делаем, — поддержи проект.\n\n"
+        "Каждый донат помогает двигаться дальше."
     )
     return send_bot_message(vk, message, peer_id=peer_id, keyboard=chat_donation_keyboard())
 
@@ -2513,12 +2517,23 @@ def announce_rank_achievement(vk, user_id: int, previous_total: int) -> None:
 
 def record_social_message(vk, conn, user_id: int, message, now: int) -> None:
     previous_total = db.get_total_message_count(conn, user_id)
+    message_time = message_field(message, "date", now)
     db.record_message(
         conn,
         user_id,
-        message_field(message, "date", now),
+        message_time,
         classify_media(message),
     )
+    # The lottery counts only clean, plain-text messages accepted by moderation.
+    if (not message_attachments(message) and not event_field(message, "geo")
+            and not event_field(message, "fwd_messages")):
+        if weekly_lottery.record_message(conn, user_id, message_text(message), message_time):
+            send_bot_message(
+                vk,
+                "🎟 Ты получил билет в еженедельную лотерею ASTRA! "
+                "Теперь ты участвуешь в воскресном розыгрыше Don Premium.",
+                peer_id=config.CHAT_PEER_ID,
+            )
     announce_rank_achievement(vk, user_id, previous_total)
 
 
@@ -2563,6 +2578,8 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
         return f"{value} {form}"
 
     lines = [f"👤 {mention(target_id, names.get(target_id))}"]
+    if weekly_lottery.has_won(conn, target_id):
+        lines.append("🏆 Победитель ASTRA WEEKLY лотерея")
     if target_id in config.ADMIN_IDS:
         lines.extend(["", "🛡️ АДМИНИСТРАТОР ЧАТА"])
     if donut_premium:
@@ -2885,6 +2902,115 @@ def handle_king_mute_command(vk, conn, from_id: int, text: str, now: int,
     return True
 
 
+
+def lottery_announcement_text() -> str:
+    return (
+        "🎟 ASTRA — ЕЖЕНЕДЕЛЬНАЯ ЛОТЕРЕЯ\n\n"
+        "Пиши сообщения в социальном чате и получи шанс выиграть Don Premium!\n\n"
+        "🎫 1 билет за 1 000 засчитываемых текстовых сообщений.\n"
+        "⏱ Новый период: понедельник 00:00 — воскресенье 20:59 МСК.\n"
+        "🏆 Розыгрыш: каждое воскресенье в 21:00 МСК.\n"
+        "🎁 Приз: Don Premium на 3 дня.\n\n"
+        "Учитываются только обычные текстовые сообщения длиной от 3 символов. "
+        "Команды, медиа, спам, повторы подряд и сообщения сверх лимита 30 в час не учитываются.\n"
+        "Участие бесплатное. Один участник получает не более одного билета за неделю.\n\n"
+        "Проверь свой прогресс командой /лотерея. Список обладателей билетов — /участники."
+    )
+
+
+def handle_lottery_command(vk, conn, from_id: int, text: str, now: int) -> bool:
+    match = re.fullmatch(r"/лотерея(?:\s+(анонс))?", text.strip(), re.IGNORECASE)
+    if not match:
+        return False
+    if match.group(1):
+        if from_id not in config.ADMIN_IDS:
+            send_bot_message(vk, "🛡 Публиковать анонс лотереи могут только администраторы.",
+                             temporary=True)
+        else:
+            send_bot_message(vk, lottery_announcement_text(), peer_id=config.CHAT_PEER_ID)
+        return True
+
+    status = weekly_lottery.user_status(conn, from_id, now)
+    draw_at = weekly_lottery.next_draw(now).strftime("%d.%m.%Y в %H:%M")
+    if status["closed"]:
+        state = "⏳ Приём сообщений за эту неделю завершён."
+    elif status["ticket"]:
+        state = "🎟 Билет уже получен! Ты участвуешь в розыгрыше."
+    else:
+        state = f"📈 Прогресс: {status['messages']} / 1 000 сообщений.\n" \
+                f"✍️ До билета осталось: {status['remaining']}."
+    send_bot_message(
+        vk,
+        "🎟 ASTRA — ЛОТЕРЕЯ\n\n"
+        f"{state}\n\n"
+        f"🏆 Ближайший розыгрыш: {draw_at} МСК\n"
+        "🎁 Приз: Don Premium на 3 дня.\n\n"
+        "Билет выдаётся автоматически после 1 000 засчитываемых текстовых сообщений. "
+        "Один билет на участника за неделю, участие бесплатное.\n"
+        "Период: понедельник 00:00 — воскресенье 20:59 МСК. "
+        "Лимит — 30 сообщений в час. Команды, медиа, короткие сообщения, "
+        "повторы подряд и сообщения, удалённые за нарушения, не учитываются.\n\n"
+        "Список обладателей билетов: /участники",
+        peer_id=config.CHAT_PEER_ID,
+    )
+    return True
+
+
+def handle_lottery_participants_command(vk, conn, from_id: int, text: str, now: int) -> bool:
+    if not re.fullmatch(r"/участники", text.strip(), re.IGNORECASE):
+        return False
+    holders = weekly_lottery.ticket_holders(conn, now)
+    if not holders:
+        send_bot_message(vk, "🎟 Пока никто не получил билет в текущем розыгрыше.",
+                         peer_id=config.CHAT_PEER_ID)
+        return True
+    user_ids = [int(item["user_id"]) for item in holders]
+    names = get_user_names(vk, user_ids)
+    header = f"🎟 ОБЛАДАТЕЛИ БИЛЕТОВ ASTRA — {len(holders)}\n\n"
+    lines = [
+        f"{index}. {mention(user_id, names.get(user_id))}"
+        for index, user_id in enumerate(user_ids, 1)
+    ]
+    # Keep each VK message comfortably below the platform message-size limit.
+    chunks = []
+    current = header
+    for line in lines:
+        if len(current) + len(line) + 1 > 3500:
+            chunks.append(current)
+            current = "🎟 Продолжение списка\n\n"
+        current += line + "\n"
+    if current.strip():
+        chunks.append(current.rstrip())
+    for chunk in chunks:
+        send_bot_message(vk, chunk, peer_id=config.CHAT_PEER_ID)
+    return True
+
+
+def publish_due_lottery_results(vk, conn, timestamp: int) -> None:
+    weekly_lottery.settle_due_periods(conn, timestamp)
+    for draw in weekly_lottery.pending_announcements(conn):
+        if draw["winner_id"]:
+            winner_id = int(draw["winner_id"])
+            names = get_user_names(vk, [winner_id])
+            winner = mention(winner_id, names.get(winner_id))
+            message = (
+                "🎉 ИТОГИ ЛОТЕРЕИ ASTRA!\n\n"
+                f"🎟 Билеты получили: {draw['ticket_count']} участника\n\n"
+                f"🏆 Победитель: {winner}\n\n"
+                "🎁 Приз: Don Premium на 3 дня!\n\n"
+                "Поздравляем победителя! Спасибо всем за активность и участие.\n"
+                "Следующий розыгрыш начнётся в понедельник — у вас будет новая возможность получить билет!"
+            )
+        else:
+            message = (
+                "🎟 ИТОГИ ЛОТЕРЕИ ASTRA\n\n"
+                "На этой неделе никто не получил билет, поэтому победитель не определён.\n"
+                "Новый период начнётся в понедельник в 00:00 МСК. Участвуйте!"
+            )
+        if send_bot_message(vk, message, peer_id=config.CHAT_PEER_ID) > 0:
+            weekly_lottery.mark_announced(conn, draw["period_key"], timestamp)
+
+
 def handle_command(vk, conn, from_id: int, text: str, now: int,
                    command_message=None) -> bool:
     stripped = text.strip()
@@ -2893,7 +3019,13 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
     if not stripped.startswith("/"):
         return False
 
+    if astra_ai.handle_command(conn, from_id, stripped, command_message):
+        return True
     if handle_manual_premium_command(vk, conn, from_id, stripped, now):
+        return True
+    if handle_lottery_command(vk, conn, from_id, stripped, now):
+        return True
+    if handle_lottery_participants_command(vk, conn, from_id, stripped, now):
         return True
     if handle_roulette_command(vk, conn, from_id, stripped, now, command_message):
         return True
@@ -3279,6 +3411,14 @@ def handle_new_message(vk, conn, message) -> None:
         identity = f"missing:{uuid.uuid4().hex}"
         log.error("Сообщение без id/cmid: peer=%s", peer_id)
     key = f"message:{peer_id}:{identity}"
+    if peer_id == config.CHAT_PEER_ID:
+        # Archive the original incoming event before moderation/command processing.
+        # Tests and a few legacy call sites may pass a plain sqlite3 connection
+        # that already has an open transaction; do not start a nested transaction.
+        with db._lock:
+            astra_memory.archive(conn, message, peer_id)
+            conn.commit()
+        astra_stt.schedule(message, peer_id, identity)
     db.store_inbox(conn, key, message)
     process_inbox(vk, conn)
 
@@ -3544,6 +3684,9 @@ def scheduler_tick(vk, conn, now=None):
     global ACTIVE_CONN
     ACTIVE_CONN = conn
     now = datetime.now(config.CHAT_TZ) if now is None else now.astimezone(config.CHAT_TZ)
+    lottery_timestamp = int(now.timestamp())
+    weekly_lottery.ensure_period(conn, lottery_timestamp)
+    publish_due_lottery_results(vk, conn, lottery_timestamp)
     export_key = f"chat-stats-export:{now.date().isoformat()}"
     if not db.scheduler_event_claimed(conn, export_key):
         if chat_stats_export.export_history(conn, now.date()):
