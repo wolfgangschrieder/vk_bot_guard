@@ -44,6 +44,18 @@ class AstraMemoryTests(unittest.TestCase):
         self.assertEqual(row["status"], "done")
         self.assertEqual(row["transcript"], "Предлагаю встречу")
 
+    def test_search_finds_voice_transcripts(self):
+        astra_memory.archive(self.conn, {
+            "id": 14, "from_id": 4, "date": 1700000000, "text": "",
+            "attachments": [{
+                "type": "audio_message",
+                "audio_message": {"transcript": "В субботу встречаемся у дома"},
+            }],
+        }, 2000000002)
+        rows = astra_memory.search_messages(self.conn, 2000000002, "встречаемся")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("встречаемся", rows[0]["transcripts"])
+
     def test_forwarded_and_reply_context_are_preserved(self):
         msg = {
             "id": 13, "from_id": 4, "date": 1700000000, "text": "Смотри",

@@ -212,8 +212,8 @@ def _import_legacy_archive(conn) -> None:
 
 
 def ensure_schema(conn) -> None:
-    _prepare_legacy_schema(conn)
     """Create ASTRA tables idempotently; does not touch the main migration version."""
+    _prepare_legacy_schema(conn)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS astra_schema_migrations (
             version INTEGER PRIMARY KEY,
@@ -432,10 +432,25 @@ def save_transcript(conn, peer_id: int, identity: str, attachment_index: int,
           str(provider or ""), str(language or ""), now, now))
 
 
+def _attach_transcripts(conn, rows: Iterable[Any]) -> list[dict]:
+    enriched = []
+    for row in rows:
+        item = dict(row)
+        if "transcripts" not in item:
+            transcript_row = conn.execute("""
+                SELECT GROUP_CONCAT(transcript, char(10)) AS value
+                FROM astra_transcripts
+                WHERE peer_id=? AND message_identity=? AND status='done'
+            """, (item["peer_id"], item["identity"])).fetchone()
+            item["transcripts"] = (transcript_row["value"] or "") if transcript_row else ""
+        enriched.append(item)
+    return enriched
+
+
 def search_messages(conn, peer_id: int, query: str, limit: int = 50,
                     start_at: int | None = None, end_at: int | None = None,
                     author_id: int | None = None) -> list[dict]:
-    """Search exact terms using FTS5, falling back to LIKE; always scoped to one chat."""
+    """Search message text and voice transcripts; always scope results to one chat."""
     query = str(query or "").strip()
     if not query:
         return []
@@ -452,10 +467,11 @@ def search_messages(conn, peer_id: int, query: str, limit: int = 50,
         clauses.append("m.author_id=?")
         params.append(int(author_id))
     where = " AND ".join(clauses)
-    words = [w for w in re.findall(r"[\\w-]+", query, flags=re.UNICODE) if w]
+    words = [w for w in re.findall(r"[\w-]+", query, flags=re.UNICODE) if w]
     if not words:
         return []
     match_query = " AND ".join('"' + word.replace('"', '""') + '"' for word in words)
+    rows = []
     try:
         rows = conn.execute(f"""
             SELECT m.* FROM astra_messages_fts f
@@ -470,7 +486,21 @@ def search_messages(conn, peer_id: int, query: str, limit: int = 50,
             WHERE {where} AND {like_clauses}
             ORDER BY m.created_at DESC, m.id DESC LIMIT ?
         """, (*params, *[f"%{word}%" for word in words], limit)).fetchall()
-    return [dict(row) for row in rows]
+
+    found = {int(row["id"]): row for row in rows}
+    # Voice transcripts are stored separately and searched independently from text.
+    transcript_clauses = " AND ".join(["t.transcript LIKE ?"] * len(words))
+    transcript_rows = conn.execute(f"""
+        SELECT DISTINCT m.* FROM astra_messages m
+        JOIN astra_transcripts t
+          ON t.peer_id=m.peer_id AND t.message_identity=m.identity AND t.status='done'
+        WHERE {where} AND {transcript_clauses}
+        ORDER BY m.created_at DESC, m.id DESC LIMIT ?
+    """, (*params, *[f"%{word}%" for word in words], limit)).fetchall()
+    for row in transcript_rows:
+        found[int(row["id"])] = row
+    ordered = sorted(found.values(), key=lambda row: (row["created_at"], row["id"]), reverse=True)
+    return _attach_transcripts(conn, ordered[:limit])
 
 
 def get_recent_context(conn, peer_id: int, limit: int = 100,
@@ -536,7 +566,7 @@ def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
         by_id = {row["id"]: dict(row) for row in rows}
         by_id.update({row["id"]: dict(row) for row in neighbors})
         selected = sorted(by_id.values(), key=lambda item: (item["created_at"], item["id"]))
-        return selected[-min(200, limit * 2):]
+        return _attach_transcripts(conn, selected[-min(200, limit * 2):])
     return get_recent_context(conn, peer_id, limit, start_at, end_at, author_id)
 
 
