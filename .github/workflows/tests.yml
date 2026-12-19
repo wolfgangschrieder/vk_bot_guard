@@ -36,4 +36,5 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - run: bash -n scripts/deploy_astra.sh
       - run: python -m unittest discover -s tests -p "test_astra*.py" -v
