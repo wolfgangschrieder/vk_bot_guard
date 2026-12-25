@@ -483,6 +483,16 @@ class AstraDonutTests(unittest.TestCase):
         self.assertIsNone(unknown["display_name"])
         self.assertEqual(unknown["role"], "премиум")
 
+    def test_recent_context_preserves_author_and_batches_names(self):
+        rows = [{"author_id": 99, "text": "hello", "created_at": 1},
+                {"author_id": 100, "text": "world", "created_at": 2}]
+        lookup = Mock(return_value={99: "Alice", 100: "Bob"})
+        result = astra_ai._resolve_context_names(self.conn, rows, lookup)
+        lookup.assert_called_once_with([99, 100])
+        rendered = astra_ai._recent_context_text(result)
+        self.assertIn("Alice (id99): hello", rendered)
+        self.assertIn("Bob (id100): world", rendered)
+
     def test_worker_checks_paid_access_before_api(self):
         with patch.object(astra_ai.threading, "Thread") as thread:
             self.address(text="/астра привет")
