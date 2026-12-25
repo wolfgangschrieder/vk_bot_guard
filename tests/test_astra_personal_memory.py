@@ -75,7 +75,8 @@ class PersonalMemoryTests(unittest.TestCase):
             self.assertTrue(pm.tick(self.conn,self.now+3600))
             prompt=json.loads(api.call_args.args[0])
             self.assertEqual([m["id"] for m in prompt["messages"]],ids)
-            self.assertTrue(all(m["subject"]=="" for m in prompt["messages"]))
+            self.assertTrue(all(m["subject"]=="p1" for m in prompt["messages"]))
+            self.assertIsNone(pm._consent(self.conn,self.peer,42))
             self.assertEqual(self.runs()[0]["status"],"done")
             self.assertEqual(self.runs()[0]["cost_nano_usd"],900*300+100*6+200*1200)
             self.assertEqual(len(self.insights()),1)
@@ -133,10 +134,43 @@ class PersonalMemoryTests(unittest.TestCase):
         self.assertGreater(self.cursor(),0)
         self.assertEqual(len(self.runs()),2)
 
-    def test_personal_optin_and_source_validation_no_cross_user_recall(self):
+    def test_automatic_individual_memory_for_active_users_without_commands(self):
         self.initialize()
-        pre = self.archive(user=42,text="до согласия")
+        first = self.archive(user=42,text="предлагаю встречу")
+        second = self.archive(user=43,text="обсудим настольные игры")
+        for _ in range(18):
+            self.archive(user=42)
+        def answer(raw):
+            messages = {m["id"]:m for m in json.loads(raw)["messages"]}
+            self.assertEqual(messages[first]["subject"],"p1")
+            self.assertEqual(messages[second]["subject"],"p2")
+            return self.result([
+                {"scope":"person","subject":"p1","kind":"observation","topic":"встреча",
+                 "note":"Предложение встречи","sources":[first]},
+                {"scope":"person","subject":"p2","kind":"opinion","topic":"игры",
+                 "note":"Интересная идея настольных игр","sources":[second]},
+            ])
+        with patch.object(pm,"_api",side_effect=answer):
+            self.assertTrue(pm.tick(self.conn,self.now+3600))
+        self.assertIsNone(pm._consent(self.conn,self.peer,42))
+        self.assertIsNone(pm._consent(self.conn,self.peer,43))
+        self.reopen()
+        self.assertIn("Предложение встречи",pm.recall(self.conn,42,"встреча",9999))
+        self.assertNotIn("настольных игр",pm.recall(self.conn,42,"игры",9999))
+        self.assertIn("настольных игр",pm.recall(self.conn,43,"игры",9999))
+        self.consent(42,"/память выкл")
+        self.assertNotIn("Предложение встречи",pm.recall(self.conn,42,"встреча",9999))
+        # Status is default enabled for a new user without prior commands.
+        self.consent(44,"/память")
+        out=self.conn.execute("SELECT payload FROM outbox ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertIn("включена",json.loads(out["payload"])["message"])
+
+    def test_reenable_cutoff_and_source_validation_no_cross_user_recall(self):
+        self.initialize()
+        self.consent(42,"/память выкл")
+        pre = self.archive(user=42,text="память выключена")
         self.consent(42)
+        self.consent(43,"/память выкл")
         own = self.archive(user=42,text="люблю обсуждать кино")
         other = self.archive(user=43,text="посторонний текст")
         for _ in range(18):
@@ -164,9 +198,8 @@ class PersonalMemoryTests(unittest.TestCase):
         self.assertNotIn("Интересный аргумент",pm.recall(self.conn,42,"кино",9999))
         self.assertEqual(len(self.insights()),1)
 
-    def test_revoking_consent_during_call_prevents_personal_note(self):
+    def test_disabling_automatic_memory_during_call_prevents_personal_note(self):
         self.initialize()
-        self.consent(42)
         ids=[self.archive() for _ in range(20)]
         def answer(raw):
             self.consent(42,"/память выкл")
@@ -176,8 +209,7 @@ class PersonalMemoryTests(unittest.TestCase):
             self.assertTrue(pm.tick(self.conn,self.now+3600))
         self.assertEqual(len(self.insights()),0)
 
-    def test_self_memory_only_consent_after_optin_and_clear(self):
-        self.consent(42)
+    def test_self_memory_automatic_and_clear(self):
         for i in range(8):
             astra_memory.log_ai_run(self.conn,self.peer,42,"встреча",status="done",
                                     request={"access":"donut","query":"встреча на крыше"},
@@ -232,6 +264,8 @@ class PersonalMemoryTests(unittest.TestCase):
     def test_command_other_chat_is_silent_and_regular_user_can_control_consent(self):
         self.assertTrue(pm.handle_command(self.conn,42,"/память вкл",{"peer_id":self.peer+1}))
         self.assertIsNone(pm._consent(self.conn,self.peer,42))
+        self.assertTrue(self.consent(42,"/память выкл"))
+        self.assertFalse(pm._consent(self.conn,self.peer,42)["enabled"])
         self.assertTrue(self.consent(42))
         self.assertTrue(pm._consent(self.conn,self.peer,42)["enabled"])
         self.assertFalse(pm.handle_command(self.conn,42,"/астра",{"peer_id":self.peer}))

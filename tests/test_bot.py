@@ -23,11 +23,13 @@ class TimeoutSessionTests(unittest.TestCase):
 
 
 class BotTests(unittest.TestCase):
-    def test_astra_memory_optin_through_inbox(self):
-        bot.handle_new_message(self.vk, self.conn, self.message('/память вкл', uid=10))
-        row = self.conn.execute("SELECT enabled FROM astra_memory_consent WHERE user_id=10").fetchone()
-        self.assertEqual(row["enabled"], 1)
+    def test_astra_memory_default_and_optout_through_inbox(self):
+        bot.handle_new_message(self.vk, self.conn, self.message('/память', uid=10, mid=1))
         self.assertIn("включена", self.queued('send')[-1]['message'])
+        bot.handle_new_message(self.vk, self.conn, self.message('/память выкл', uid=10, mid=2))
+        row = self.conn.execute("SELECT enabled FROM astra_memory_consent WHERE user_id=10").fetchone()
+        self.assertEqual(row["enabled"], 0)
+        self.assertIn("отключена", self.queued('send')[-1]['message'])
 
     def test_astra_request_counter_through_inbox(self):
         db.grant_manual_premium_month(self.conn, 10, self.now)
