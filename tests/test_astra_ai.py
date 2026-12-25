@@ -1,8 +1,12 @@
 import json
+import tempfile
 import unittest
-from unittest.mock import patch
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import astra_ai
+import astra_memory
 import config
 import database as db
 import astra_stt
@@ -111,6 +115,204 @@ class AstraAiTests(unittest.TestCase):
         self.assertTrue(astra_stt._allowed_audio_url("https://cs1.vk.com/audio.ogg"))
         self.assertFalse(astra_stt._allowed_audio_url("http://cs1.vk.com/audio.ogg"))
         self.assertFalse(astra_stt._allowed_audio_url("https://example.com/audio.ogg"))
+
+
+class AstraDonutTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = str(Path(temp.name) / "moderator.db")
+        self.conn = db.connect(self.path)
+        self.addCleanup(lambda: self.conn.close())
+        self.addCleanup(astra_ai._ACTIVE_ADMINS.clear)
+        self.peer = {"peer_id": config.CHAT_PEER_ID}
+        self.now = datetime(2026, 12, 25, 23, 59, tzinfo=config.CHAT_TZ).timestamp()
+        for patcher in (patch.object(config, "ADMIN_IDS", {99}),
+                        patch.object(config, "DB_PATH", self.path),
+                        patch.object(astra_ai.time, "time", return_value=self.now)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.donut_event(100, "create")
+        self.donut_event(101, "create")
+
+    def donut_event(self, user_id, action):
+        return db.process_donut_event(self.conn, {
+            "event_id": f"{user_id}-{action}", "type": f"donut_subscription_{action}",
+            "object": {"user_id": user_id, "amount": 100},
+        }, 100)
+
+    def address(self, user=100, text="/астра", peer=None):
+        return astra_ai.handle_command(self.conn, user, text, self.peer if peer is None else peer)
+
+    def used(self, user=100):
+        return self.conn.execute(
+            "SELECT COALESCE(SUM(used),0) FROM daily_command_usage WHERE user_id=? AND command=?",
+            (user, astra_ai.DONUT_USAGE_COMMAND),
+        ).fetchone()[0]
+
+    def output(self):
+        return [json.loads(row["payload"]) for row in self.conn.execute("SELECT payload FROM outbox ORDER BY id")]
+
+    def reopen(self):
+        self.conn.close()
+        self.conn = db.connect(self.path)
+
+    def test_ten_per_day_persist_across_restart_and_reset_at_midnight(self):
+        for _ in range(9):
+            self.assertTrue(self.address())
+        self.reopen()
+        self.address(text="/astra")
+        self.assertEqual(self.used(), 10)
+        self.address()
+        self.assertEqual(self.used(), 10)
+        self.assertIn("10 обращений", self.output()[-1]["message"])
+        self.address(user=101)
+        self.assertEqual(self.used(101), 1)
+        with patch.object(astra_ai.time, "time", return_value=self.now + 60):
+            self.address()
+        self.assertEqual(self.used(), 11)
+        self.assertEqual(self.output()[-1]["message"], "Да, я здесь. Слушаю.")
+        self.assertTrue(all(item["peer_id"] == config.CHAT_PEER_ID for item in self.output()))
+
+    def test_admin_unlimited_and_unpaid_manual_and_expired_silent(self):
+        db.grant_manual_premium_month(self.conn, 102, self.now)
+        self.donut_event(101, "expired")
+        for user in (101, 102, 103):
+            self.address(user=user)
+            self.assertEqual(self.used(user), 0)
+        self.assertEqual(self.output(), [])
+        for _ in range(12):
+            self.address(user=99)
+        self.assertEqual(self.used(99), 0)
+        self.assertEqual(len(self.output()), 12)
+
+    def test_cancelled_paid_term_retains_access_until_expiry(self):
+        self.donut_event(100, "cancelled")
+        self.address()
+        self.assertEqual(self.used(), 1)
+        self.donut_event(100, "expired")
+        self.address()
+        self.assertEqual(self.used(), 1)
+        self.assertEqual(len(self.output()), 1)
+
+    def test_no_quota_on_wrong_chat_long_message_or_busy(self):
+        self.address(peer={"peer_id": config.MODERATION_CHAT_PEER_ID})
+        self.assertEqual(self.output(), [])
+        self.address(text="/астра " + "я" * 994)
+        self.assertIn("1000", self.output()[-1]["message"])
+        self.assertEqual(self.used(), 0)
+        astra_ai._ACTIVE_ADMINS.add(100)
+        self.address(text="/астра привет")
+        self.assertIn("предыдущим", self.output()[-1]["message"])
+        self.assertEqual(self.used(), 0)
+        astra_ai._ACTIVE_ADMINS.clear()
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            self.address(text="/астра " + "я" * 993)
+            thread.return_value.start.assert_called_once()
+        self.assertEqual(self.used(), 1)
+
+    def test_rolled_back_inbox_run_cannot_call_api(self):
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            with self.assertRaises(RuntimeError):
+                with db.atomic(self.conn):
+                    self.address(text="/астра привет")
+                    raise RuntimeError("rollback")
+            args = thread.call_args.kwargs["args"]
+        self.assertEqual(self.used(), 0)
+        with patch.object(astra_ai, "_deepseek") as api:
+            astra_ai._run_analysis(*args)
+            api.assert_not_called()
+        self.assertEqual(self.output(), [])
+
+    def test_donut_history_private_per_user_and_persistent(self):
+        self.address()
+        self.address(user=101)
+        astra_memory.log_ai_run(self.conn, config.CHAT_PEER_ID, 100, "private",
+                                status="done", request={"access": "admin", "query": "private"},
+                                response_text="не включать")
+        astra_memory.log_ai_run(self.conn, config.CHAT_PEER_ID + 1, 100, "wrong chat",
+                                status="done", request={"access": "donut", "query": "wrong chat"},
+                                response_text="не включать")
+        self.conn.commit()
+        self.reopen()
+        history = astra_ai._get_donut_history(self.conn, 100, 9999)
+        self.assertEqual(history, [
+            {"role": "user", "content": "/астра"},
+            {"role": "assistant", "content": "Да, я здесь. Слушаю."},
+        ])
+
+    def test_donut_history_keeps_last_six_completed_pairs(self):
+        for i in range(8):
+            astra_memory.log_ai_run(
+                self.conn, config.CHAT_PEER_ID, 100, f"question {i}",
+                status="done", request={"access": "donut", "query": f"question {i}"},
+                response_text=f"answer {i}",
+            )
+        astra_memory.log_ai_run(
+            self.conn, config.CHAT_PEER_ID, 100, "failed", status="failed",
+            request={"access": "donut", "query": "failed"}, response_text="failed",
+        )
+        self.conn.commit()
+        history = astra_ai._get_donut_history(self.conn, 100, 9999)
+        self.assertEqual(len(history), 12)
+        self.assertEqual(history[0]["content"], "question 2")
+        self.assertEqual(history[-1]["content"], "answer 7")
+
+    def test_donut_worker_reads_archive_history_disables_thinking_and_records_usage(self):
+        self.address()
+        self.reopen()
+        astra_memory.archive(self.conn, {
+            "id": 500, "from_id": 1234, "date": int(self.now) - 100 * 86400,
+            "text": "очень старое обсуждение встречи",
+        }, config.CHAT_PEER_ID)
+        astra_memory.archive(self.conn, {
+            "id": 501, "from_id": 4321, "date": int(self.now) - 5,
+            "text": "недавнее сообщение другого участника",
+        }, config.CHAT_PEER_ID)
+        self.conn.commit()
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            self.address(text="/астра что обсуждали за всё время?")
+            args = thread.call_args.kwargs["args"]
+        router = {"source": "archive", "all_time": True, "search_query": "", "author_id": None}
+        responses = []
+        for content in (json.dumps(router), "Да, обсуждали встречу)"):
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 123, "completion_tokens": 30,
+                          "prompt_cache_hit_tokens": 23, "prompt_cache_miss_tokens": 100},
+            }
+            responses.append(response)
+        with patch.dict(astra_ai.os.environ, {"DEEPSEEK_API_KEY": "test-key"}), \
+             patch.object(astra_ai.requests, "post", side_effect=responses) as post:
+            astra_ai._run_analysis(*args)
+        self.assertEqual(post.call_count, 2)
+        for call in post.call_args_list:
+            self.assertEqual(call.kwargs["json"]["thinking"], {"type": "disabled"})
+        messages = post.call_args_list[-1].kwargs["json"]["messages"]
+        self.assertIn("Да, я здесь. Слушаю.", [item["content"] for item in messages])
+        self.assertIn("очень старое обсуждение встречи", messages[-1]["content"])
+        self.assertIn("недавнее сообщение другого участника", messages[-1]["content"])
+        row = self.conn.execute("SELECT * FROM astra_ai_runs ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(row["status"], "done")
+        request = json.loads(row["request_json"])
+        self.assertEqual(request["access"], "donut")
+        self.assertEqual(len(request["api_calls"]), 2)
+        self.assertEqual(request["api_calls"][1]["usage"]["prompt_tokens"], 123)
+        self.assertEqual(self.output()[-1]["message"], "Да, обсуждали встречу)")
+        self.assertEqual(self.used(), 2)
+
+    def test_worker_checks_paid_access_before_api(self):
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            self.address(text="/астра привет")
+            args = thread.call_args.kwargs["args"]
+        self.donut_event(100, "expired")
+        with patch.object(astra_ai, "_deepseek") as api:
+            astra_ai._run_analysis(*args)
+            api.assert_not_called()
+        self.assertEqual(self.output(), [])
+        self.assertEqual(self.used(), 1)
+        self.assertEqual(self.conn.execute("SELECT status FROM astra_ai_runs").fetchone()[0], "failed")
 
 
 if __name__ == "__main__":

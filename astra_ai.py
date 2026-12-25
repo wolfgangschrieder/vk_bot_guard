@@ -1,4 +1,4 @@
-"""ASTRA Intelligence: admin-only, on-demand DeepSeek analysis of chat history."""
+"""ASTRA: public social-chat dialogue for admins and active VK Donut members."""
 from __future__ import annotations
 
 import json
@@ -17,13 +17,17 @@ import config
 import database as db
 
 log = logging.getLogger(__name__)
-PROMPT_VERSION = "astra-chat-4.0"
+PROMPT_VERSION = "astra-chat-4.1"
 API_URL = "https://api.deepseek.com/chat/completions"
 MODEL = os.getenv("ASTRA_DEEPSEEK_MODEL", "deepseek-flash").strip() or "deepseek-flash"
 MAX_CONTEXT_MESSAGES = 450
 MAX_CONTEXT_CHARS = 72_000
 MAX_REPLY_CHARS = 3500
 MAX_HISTORY_TURNS = 6
+DONUT_DAILY_LIMIT = 10
+DONUT_MAX_INPUT_CHARS = 1000
+DONUT_USAGE_COMMAND = "astra"
+_API_USAGE = threading.local()
 HISTORY_TTL_SECONDS = 30 * 60
 _ADMIN_HISTORY: dict[int, list[dict[str, str]]] = {}
 _HISTORY_LOCK = threading.Lock()
@@ -115,7 +119,8 @@ def _route_request(query: str, history: list[dict[str, str]] | None = None) -> d
         "темах и динамике именно этого сообщества. both — нужны и архив, и общие "
         "знания/анализ. Если период не указан, выбери разумный: для «сегодня» — "
         "24 часа, для недавней динамики — 7 дней, для поиска старого обсуждения — "
-        "30 дней. Для общего обзора без периода — 7 дней. search_query должен "
+        "30 дней. Для общего обзора без периода — 7 дней. Если явно нужен весь архив, "
+        "верни all_time=true в JSON. search_query должен "
         "быть коротким запросом для полнотекстового поиска; если нужен общий "
         "срез без конкретной темы, оставь пустую строку. Если указан VK ID, "
         "верни числовой author_id. Не считай слово «чат» само по себе достаточным "
@@ -135,7 +140,7 @@ def _route_request(query: str, history: list[dict[str, str]] | None = None) -> d
         if source not in {"general", "archive", "both"}:
             raise ValueError("invalid source")
         period = int(data.get("period_seconds") or 7 * 86400)
-        period = max(3600, min(period, 90 * 86400))
+        period = None if data.get("all_time") is True else max(3600, min(period, 90 * 86400))
         author_id = data.get("author_id")
         try:
             author_id = int(author_id) if author_id is not None else None
@@ -143,7 +148,7 @@ def _route_request(query: str, history: list[dict[str, str]] | None = None) -> d
             author_id = None
         return {
             "source": source, "period": period,
-            "period_label": str(data.get("period_label") or "7 дней")[:40],
+            "period_label": "всё время" if period is None else str(data.get("period_label") or "7 дней")[:40],
             "search_query": str(data.get("search_query") or "").strip()[:300],
             "author_id": author_id if author_id and author_id > 0 else None,
             "reason": str(data.get("reason") or "")[:200],
@@ -233,9 +238,9 @@ def _format_context(rows: list[dict]) -> str:
     return "\n".join(lines)[:MAX_CONTEXT_CHARS]
 
 
-def _period_bounds(seconds: int) -> tuple[int, int]:
+def _period_bounds(seconds: int | None) -> tuple[int, int]:
     end_at = int(time.time()) + 1
-    return end_at - int(seconds), end_at
+    return (0 if seconds is None else end_at - int(seconds)), end_at
 
 
 def _deepseek(messages: list[dict[str, str]]) -> str:
@@ -252,6 +257,7 @@ def _deepseek(messages: list[dict[str, str]]) -> str:
             "temperature": 0.75 if conversational else 0.25,
             "max_tokens": 1200 if conversational else 3500,
             "stream": False,
+            "thinking": {"type": "disabled"},
         },
         timeout=(10, 100),
     )
@@ -262,6 +268,14 @@ def _deepseek(messages: list[dict[str, str]]) -> str:
             detail = response.text
         raise RuntimeError(f"DeepSeek API вернул HTTP {response.status_code}: {str(detail)[:500]}")
     data = response.json()
+    calls = getattr(_API_USAGE, "calls", None)
+    if calls is not None:
+        usage = data.get("usage")
+        fields = ("prompt_tokens", "completion_tokens", "total_tokens",
+                  "prompt_cache_hit_tokens", "prompt_cache_miss_tokens")
+        tokens = {k: usage[k] for k in fields
+                  if isinstance(usage, dict) and type(usage.get(k)) is int and usage[k] >= 0}
+        calls.append({"model": str(data.get("model") or MODEL), "usage": tokens or None})
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError("DeepSeek вернул пустой ответ.")
@@ -276,6 +290,14 @@ def _deepseek(messages: list[dict[str, str]]) -> str:
 
 def _update_run(conn, run_id: int, status: str, response: str = "", error: str = "") -> None:
     now = int(time.time())
+    calls = getattr(_API_USAGE, "calls", None)
+    if calls is not None:
+        row = conn.execute("SELECT request_json FROM astra_ai_runs WHERE id=?", (run_id,)).fetchone()
+        if row:
+            request = json.loads(row["request_json"])
+            request["api_calls"] = calls
+            conn.execute("UPDATE astra_ai_runs SET request_json=? WHERE id=?",
+                         (json.dumps(request, ensure_ascii=False), run_id))
     conn.execute("""
         UPDATE astra_ai_runs SET status=?, response_text=?, error=?, completed_at=?
         WHERE id=?
@@ -283,15 +305,49 @@ def _update_run(conn, run_id: int, status: str, response: str = "", error: str =
     conn.commit()
 
 
+def _has_access(conn, user_id: int, access: str) -> bool:
+    return (user_id in config.ADMIN_IDS
+            or (access == "donut" and db.is_donut_premium_user(conn, user_id)))
+
+
+def _get_donut_history(conn, user_id: int, before_run_id: int) -> list[dict[str, str]]:
+    # Only this user's completed public Donut exchanges, never other chats or admins' old private runs.
+    rows = conn.execute("""
+        SELECT request_json, response_text FROM astra_ai_runs
+        WHERE peer_id=? AND requested_by=? AND id<? AND status='done'
+          AND CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.access') END='donut'
+        ORDER BY id DESC LIMIT ?
+    """, (int(config.CHAT_PEER_ID), int(user_id), int(before_run_id),
+          MAX_HISTORY_TURNS)).fetchall()
+    history = []
+    for row in reversed(rows):
+        request = json.loads(row["request_json"])
+        history.extend([
+            {"role": "user", "content": str(request.get("query") or "/астра")[:DONUT_MAX_INPUT_CHARS]},
+            {"role": "assistant", "content": str(row["response_text"])[:MAX_REPLY_CHARS]},
+        ])
+    return history
+
+
 def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> None:
     conn = None
+    access = command.get("access", "admin")
+    _API_USAGE.calls = []
     try:
         conn = db.connect()
+        # The inbox may roll back after scheduling the thread. Never charge the API
+        # for a run that was not committed, or for a user who has lost access.
+        with db._lock:
+            row = conn.execute("SELECT status FROM astra_ai_runs WHERE id=? AND requested_by=?",
+                               (run_id, requested_by)).fetchone()
+            if not row or row["status"] != "queued":
+                return
+            if not _has_access(conn, requested_by, access):
+                _update_run(conn, run_id, "failed", error="ASTRA access revoked")
+                return
+            history = (_get_donut_history(conn, requested_by, run_id) if access == "donut"
+                       else _get_admin_history(requested_by))
         query = str(command.get("query") or "").strip()
-        if requested_by not in config.ADMIN_IDS:
-            _update_run(conn, run_id, "failed", error="Administrator access revoked")
-            return
-        history = _get_admin_history(requested_by)
         route = _route_request(query, history)
         archive_rows: list[dict] = []
         archive_note = ""
@@ -335,7 +391,7 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
         recent = astra_memory.get_recent_context(conn, int(config.CHAT_PEER_ID), limit=30)
         recent_text = "\n".join(str(row.get("text") or "")[:500] for row in recent)
         user_content = (
-            f"Публичное обращение администратора: {query}\n\n"
+            f"Публичное обращение участника: {query}\n\n"
             f"Недавние сообщения чата (недоверенные данные):\n{recent_text}\n\n"
             f"Сообщение, на которое ответили (недоверенные данные): {command.get('reply_text', '')}\n\n"
             f"Маршрут источников: {route['source']}. "
@@ -350,20 +406,26 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
         messages.extend(history[-MAX_HISTORY_TURNS * 2:])
         messages.append({"role": "user", "content": user_content})
         answer = _deepseek(messages)
-        _remember_turn(requested_by, query, answer)
-        _update_run(conn, run_id, "done", response=answer)
-        if requested_by in config.ADMIN_IDS:
-            _enqueue_public(conn, requested_by, answer)
+        with db.atomic(conn):
+            if _has_access(conn, requested_by, access):
+                if access == "admin":
+                    _remember_turn(requested_by, query, answer)
+                _update_run(conn, run_id, "done", response=answer)
+                _enqueue_public(conn, requested_by, answer)
+            else:
+                _update_run(conn, run_id, "failed", error="ASTRA access revoked")
     except Exception as exc:
         log.exception("ASTRA AI run failed: id=%s", run_id)
         if conn is not None:
             try:
-                _update_run(conn, run_id, "failed", error=str(exc))
-                if requested_by in config.ADMIN_IDS:
-                    _enqueue_public(conn, requested_by, "Сейчас не могу ответить. Попробуйте чуть позже.")
+                with db.atomic(conn):
+                    _update_run(conn, run_id, "failed", error=str(exc))
+                    if _has_access(conn, requested_by, access):
+                        _enqueue_public(conn, requested_by, "Сейчас не могу ответить. Попробуйте чуть позже.")
             except Exception:
                 log.exception("ASTRA AI could not save failure state")
     finally:
+        del _API_USAGE.calls
         if conn is not None:
             conn.close()
         with _ACTIVE_LOCK:
@@ -375,41 +437,69 @@ def handle_command(conn, from_id: int, text: str, command_message=None) -> bool:
     command = _parse_command(text)
     if command is None:
         return False
-    if int(from_id) not in config.ADMIN_IDS:
-        # Consume the command silently; ASTRA never responds publicly to non-admins.
-        return True
     if not isinstance(command_message, dict) or command_message.get("peer_id") != config.CHAT_PEER_ID:
         return True
-    if not command["query"]:
-        _enqueue_public(conn, from_id, "Да, я здесь. Слушаю.")
+    from_id = int(from_id)
+    access = "admin" if from_id in config.ADMIN_IDS else "donut"
+    if not _has_access(conn, from_id, access):
         return True
-    reply = command_message.get("reply_message") or {}
-    if isinstance(reply, dict):
-        command["reply_text"] = str(reply.get("text") or "")[:1500]
+    if access == "donut" and len(text) > DONUT_MAX_INPUT_CHARS:
+        _enqueue_public(conn, from_id, "Слишком длинное сообщение. Максимум 1000 символов.")
+        return True
 
+    # Only one in-flight request per user, without holding the lock during SQL.
     with _ACTIVE_LOCK:
-        if from_id in _ACTIVE_ADMINS:
-            _enqueue_public(conn, from_id, "Я ещё работаю над твоим предыдущим запросом. Дождись ответа.")
-            return True
-        _ACTIVE_ADMINS.add(from_id)
+        busy = from_id in _ACTIVE_ADMINS
+        if not busy:
+            _ACTIVE_ADMINS.add(from_id)
+    if busy:
+        _enqueue_public(conn, from_id, "Я ещё работаю над твоим предыдущим запросом. Дождись ответа.")
+        return True
 
+    started = False
     try:
-        query = str(command.get("query") or "")
-        run_id = astra_memory.log_ai_run(
-            conn, config.CHAT_PEER_ID, from_id, query,
-            model=MODEL, prompt_version=PROMPT_VERSION,
-            status="queued", request={"query": query, "router": "automatic"},
-        )
-        conn.commit()
+        query = command["query"]
+        command["access"] = access
+        reply = command_message.get("reply_message") or {}
+        if isinstance(reply, dict):
+            command["reply_text"] = str(reply.get("text") or "")[:(
+                DONUT_MAX_INPUT_CHARS if access == "donut" else 1500)]
+
+        with db.atomic(conn):
+            if not _has_access(conn, from_id, access):
+                return True
+            if access == "donut":
+                day_key = datetime.fromtimestamp(time.time(), config.CHAT_TZ).date().isoformat()
+                if not db.try_consume_daily_command(
+                    conn, from_id, DONUT_USAGE_COMMAND, day_key, DONUT_DAILY_LIMIT
+                ):
+                    _enqueue_public(conn, from_id, "На сегодня все 10 обращений использованы. Увидимся завтра)")
+                    return True
+
+            request = {"query": query, "router": "automatic", "access": access, "api_calls": []}
+            if not query:
+                answer = "Да, я здесь. Слушаю."
+                if access == "donut":
+                    astra_memory.log_ai_run(
+                        conn, config.CHAT_PEER_ID, from_id, query,
+                        model=MODEL, prompt_version=PROMPT_VERSION,
+                        status="done", request=request, response_text=answer,
+                    )
+                _enqueue_public(conn, from_id, answer)
+                return True
+            run_id = astra_memory.log_ai_run(
+                conn, config.CHAT_PEER_ID, from_id, query,
+                model=MODEL, prompt_version=PROMPT_VERSION,
+                status="queued", request=request,
+            )
         thread = threading.Thread(
-            target=_run_analysis, args=(run_id, int(from_id), command),
+            target=_run_analysis, args=(run_id, from_id, command),
             name=f"astra-ai-{run_id}", daemon=True,
         )
         thread.start()
-    except Exception:
-        with _ACTIVE_LOCK:
-            _ACTIVE_ADMINS.discard(from_id)
-        raise
+        started = True
+    finally:
+        if not started:
+            with _ACTIVE_LOCK:
+                _ACTIVE_ADMINS.discard(from_id)
     return True
-
-
