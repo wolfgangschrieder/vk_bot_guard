@@ -347,6 +347,9 @@ class AstraDonutTests(unittest.TestCase):
         for call in post.call_args_list:
             self.assertEqual(call.kwargs["json"]["thinking"], {"type": "disabled"})
         messages = post.call_args_list[-1].kwargs["json"]["messages"]
+        self.assertEqual(messages[0], {"role": "system", "content": astra_ai.SYSTEM_PROMPT})
+        self.assertIn("Не морализируй", messages[0]["content"])
+        self.assertIn("приватные сведения", messages[0]["content"])
         self.assertIn("Да, я здесь. Слушаю.", [item["content"] for item in messages])
         self.assertIn("очень старое обсуждение встречи", messages[-1]["content"])
         self.assertIn("недавнее сообщение другого участника", messages[-1]["content"])
