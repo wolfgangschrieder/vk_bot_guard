@@ -21,6 +21,7 @@ import database as db
 import morning_content
 import chat_stats_export
 import astra_memory
+import astra_personal_memory
 import astra_history
 import astra_ai
 import astra_stt
@@ -3068,6 +3069,8 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
 
     if astra_history.handle_command(conn, from_id, stripped, now):
         return True
+    if astra_personal_memory.handle_command(conn, from_id, stripped, command_message):
+        return True
     if astra_ai.handle_command(conn, from_id, stripped, command_message):
         return True
     if handle_manual_premium_command(vk, conn, from_id, stripped, now):
@@ -3823,6 +3826,9 @@ def run_forever() -> None:
     ).start()
 
     threading.Thread(target=delivery_watchdog, args=(vk, conn), name="delivery-watchdog", daemon=True).start()
+    threading.Thread(target=astra_personal_memory.run_forever,
+                     name="astra-memory-engine", daemon=True).start()
+
 
     longpoll = None
     while True:

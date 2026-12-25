@@ -14,7 +14,7 @@ from typing import Any, Iterable
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_FORWARD_DEPTH = 5
 MAX_JSON_CHARS = 200_000
 
@@ -307,6 +307,58 @@ def ensure_schema(conn) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_astra_ai_runs_created
             ON astra_ai_runs(peer_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_astra_messages_peer_id
+            ON astra_messages(peer_id, id);
+        CREATE INDEX IF NOT EXISTS idx_astra_ai_runs_user_id
+            ON astra_ai_runs(peer_id, requested_by, id);
+        CREATE TABLE IF NOT EXISTS astra_memory_engine_state (
+            peer_id INTEGER PRIMARY KEY,
+            last_message_id INTEGER NOT NULL DEFAULT 0,
+            last_attempt_at INTEGER NOT NULL DEFAULT 0,
+            maintenance_day TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS astra_memory_consent (
+            peer_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            since_message_id INTEGER NOT NULL DEFAULT 0,
+            since_run_id INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(peer_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS astra_memory_insights (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            peer_id INTEGER NOT NULL,
+            subject_id INTEGER NOT NULL DEFAULT 0,
+            kind TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            note TEXT NOT NULL,
+            source_ids_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            UNIQUE(peer_id, subject_id, kind, topic)
+        );
+        CREATE INDEX IF NOT EXISTS idx_astra_memory_insights_subject
+            ON astra_memory_insights(peer_id, subject_id, is_active, updated_at);
+        CREATE TABLE IF NOT EXISTS astra_memory_analysis_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            peer_id INTEGER NOT NULL,
+            month_key TEXT NOT NULL,
+            cursor_start INTEGER NOT NULL,
+            cursor_end INTEGER NOT NULL,
+            message_count INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            cost_nano_usd INTEGER NOT NULL,
+            usage_json TEXT NOT NULL DEFAULT '{}',
+            note_count INTEGER NOT NULL DEFAULT 0,
+            error_code TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            completed_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_astra_memory_analysis_month
+            ON astra_memory_analysis_runs(month_key);
+
     """)
     try:
         conn.execute("""
