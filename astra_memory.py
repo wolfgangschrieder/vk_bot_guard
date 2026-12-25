@@ -559,20 +559,25 @@ def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
         if not ids:
             return []
         placeholders = ",".join("?" for _ in ids)
+        # Match each hit's own ±5 minute window, not the intersection of all windows.
+        filters = []
+        params = [int(peer_id), *ids]
+        if start_at is not None:
+            filters.append("m.created_at >= ?")
+            params.append(int(start_at))
+        if end_at is not None:
+            filters.append("m.created_at <= ?")
+            params.append(int(end_at))
+        period_filter = (" AND " + " AND ".join(filters)) if filters else ""
         neighbors = conn.execute(f"""
             SELECT DISTINCT m.* FROM astra_messages m
-            WHERE m.peer_id=? AND (
-                m.id IN ({placeholders}) OR
-                m.id IN (
-                    SELECT n.id FROM astra_messages n
-                    WHERE n.peer_id=m.peer_id AND n.created_at BETWEEN
-                        (SELECT MAX(x.created_at)-300 FROM astra_messages x WHERE x.id IN ({placeholders}))
-                        AND
-                        (SELECT MIN(x.created_at)+300 FROM astra_messages x WHERE x.id IN ({placeholders}))
-                )
-            )
+            WHERE m.peer_id=? AND EXISTS (
+                SELECT 1 FROM astra_messages x
+                WHERE x.id IN ({placeholders})
+                  AND m.created_at BETWEEN x.created_at-300 AND x.created_at+300
+            ){period_filter}
             ORDER BY m.created_at DESC LIMIT ?
-        """, (int(peer_id), *ids, *ids, *ids, min(200, limit * 2))).fetchall()
+        """, (*params, min(200, limit * 2))).fetchall()
         # Merge selected matches and their nearby records, preserving chronological order.
         by_id = {row["id"]: dict(row) for row in rows}
         by_id.update({row["id"]: dict(row) for row in neighbors})

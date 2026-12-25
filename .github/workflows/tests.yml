@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: ["main", "feature/weekly-lottery-20261208"]
+    branches: ["main", "integration/**"]
   pull_request:
 
 jobs:

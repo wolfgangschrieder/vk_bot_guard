@@ -21,12 +21,10 @@ import database as db
 import morning_content
 import chat_stats_export
 import astra_memory
+import astra_history
 import astra_ai
 import astra_stt
 import weekly_lottery
-from poker.commands import PokerCommands
-from poker.storage import PokerStore
-from poker.private_cards import VkPrivateCards
 
 logging.basicConfig(
     level=logging.INFO,
@@ -37,10 +35,6 @@ logging.basicConfig(
     ],
 )
 log = logging.getLogger("vk_bot_guard")
-POKER_COMMANDS = None
-POKER_LOCK = threading.RLock()
-POKER_RESTRICTION_SECONDS = 3600
-POKER_RESTRICTION_REFRESH_SECONDS = 900
 
 CHAT_PEER_START = 2_000_000_000
 CHAT_NOMINATION_TITLE = "👑 Народная номинация"
@@ -75,6 +69,8 @@ HERO_MUTE_SECONDS = {"day": 3600, "week": 4 * 3600, "month": 8 * 3600, "year": 2
 HERO_MUTE_LABELS = {"day": "1 час", "week": "4 часа", "month": "8 часов", "year": "24 часа"}
 HERO_MUTE_PRIORITY = {"day": 1, "week": 2, "month": 3, "year": 4}
 
+MODERATION_CHAT_RULES_TEXT = "📌 **КАК ОБЩАТЬСЯ В ЧАТЕ**\n\n[РАЗРЕШЕНО 1 СООБЩЕНИЕ РАЗ В 10 МИНУТ]\n\n1. Уважайте участников — без оскорблений и унижений.\n2. Не переходите на личности — обсуждайте темы, а не собеседников.\n3. Не провоцируйте конфликты, не угрожайте и не занимайтесь травлей.\n4. Не флудите, не спамьте\n5. Не злоупотребляйте матом, капсом и повторяющимися сообщениями.\n6. Уважайте решения администрации и установленные ограничения.\n\nЗа нарушения предусмотрены удаление сообщений, временные ограничения и исключение из чата."
+
 
 def menu_keyboard() -> dict:
     return {
@@ -92,22 +88,6 @@ def menu_keyboard() -> dict:
                 },
             },
         ]],
-    }
-
-
-POKER_CHAT_INVITE_URL = "https://vk.me/join/hXLPH_jpl_G/ElsooK5yqpNz2Yb8d3v6HEQ="
-
-
-def poker_promo_keyboard() -> dict:
-    return {
-        "inline": True,
-        "buttons": [[{
-            "action": {
-                "type": "open_link",
-                "link": POKER_CHAT_INVITE_URL,
-                "label": "♠️ В покерный чат",
-            },
-        }]],
     }
 
 
@@ -270,6 +250,8 @@ def apply_mute(
             "requested_at": starts_at,
             "deletion_id": deletion_id,
         }
+        if previous_id is not None:
+            payload["previous_segment_id"] = previous_id
         if hero_period_type:
             payload.update({
                 "hero_period_type": hero_period_type,
@@ -755,27 +737,6 @@ def publish_day_mute_donation_ad(vk, peer_id: int | None = None) -> int:
     )
 
 
-def handle_social_poker_promo_command(vk, text: str) -> bool:
-    """Advertise poker only in the social chat; available to all participants."""
-    if not re.fullmatch(r"/покер", text.strip(), re.IGNORECASE):
-        return False
-    message = (
-        "♠️ ASTRA POKER ROOM ОТКРЫТ!\n\n"
-        "🃏 В нашем чате с подпиской премиум теперь можно играть в настоящий Техасский Холдем!\n\n"
-        "💰 Собирай комбинации, выигрывай фишки и поднимайся в рейтинге клуба.\n\n"
-        "🎮 Всё управление — через кнопки.\n"
-        "⏱ На ход — 2 минуты.\n"
-        "🏆 Лучшие игроки попадают в TOP-10.\n\n"
-        "Как начать?\n"
-        "Зайди в покерный чат, нажми «Сесть», затем «Готов». "
-        "Карты придут в личные сообщения от бота.\n\n"
-        "♠️ Увидимся за столом!"
-    )
-    send_bot_message(vk, message, peer_id=config.CHAT_PEER_ID,
-                     keyboard=poker_promo_keyboard())
-    return True
-
-
 def handle_donut_promo_command(vk, from_id: int, text: str,
                                command_message=None) -> bool:
     if not re.fullmatch(r"/реклама", text.strip(), re.IGNORECASE):
@@ -1116,7 +1077,7 @@ def publish_king(vk, conn, stat_date: date, *, announce=True) -> bool:
         f"🏆 ГЕРОЙ ДНЯ\n\n"
         f"{mention(user_id, names.get(user_id))}\n"
         f"Сообщений за день: {messages}\n\n"
-        f"Сегодня у Героя дня есть право выдать один мут через команду /мут + @username."
+        f"Сегодня у Героя дня есть право выдать один мут через команду /мут @username."
     )
     if hero_record:
         record_date, record_user_id, record_messages = hero_record
@@ -1186,7 +1147,7 @@ def publish_period_hero(
         f"{HERO_EMOJIS[period_type]} {title}\n\n"
         f"{mention(user_id, names.get(user_id))}\n"
         f"Сообщений за период: {messages}\n\n"
-        f"Право Героя — один мут через /мут + @username."
+        f"Право Героя — один мут через /мут @username."
     )
     if send_bot_message(vk, text) <= 0:
         return False
@@ -1380,7 +1341,7 @@ def handle_marriage_command(vk, conn, from_id: int, text: str, now: int) -> bool
     if marriage_match:
         target_text = marriage_match.group(1)
         if not target_text:
-            send_bot_message(vk, "💍 Использование: /свадьба + @username", temporary=True)
+            send_bot_message(vk, "💍 Использование: /свадьба @username", temporary=True)
             return True
         target_id = resolve_target_user_id(vk, target_text)
         if target_id <= 0:
@@ -1499,7 +1460,7 @@ def handle_marriage_command(vk, conn, from_id: int, text: str, now: int) -> bool
     if divorce_match:
         target_text = divorce_match.group(1)
         if not target_text:
-            send_bot_message(vk, "💔 Использование: /развод + @username супруга (админ может указать любого супруга)", temporary=True)
+            send_bot_message(vk, "💔 Использование: /развод @username супруга (админ может указать любого супруга)", temporary=True)
             return True
         target_id = resolve_target_user_id(vk, target_text)
         if target_id <= 0:
@@ -1592,7 +1553,7 @@ def handle_court_command(vk, conn, from_id: int, text: str, now: int,
     stripped = text.strip()
     peer_id = message_field(command_message, "peer_id", config.CHAT_PEER_ID)
 
-    start_match = re.fullmatch(r"/суд\s*\+\s*(.+)", stripped, re.IGNORECASE)
+    start_match = re.fullmatch(r"/суд(?:\s*\+\s*|\s+)(.+)", stripped, re.IGNORECASE)
     if start_match:
         if from_id not in config.ADMIN_IDS:
             if command_message is not None:
@@ -2071,7 +2032,7 @@ def handle_nomination_command(vk, conn, from_id: int, text: str, now: int,
                               command_message=None) -> bool:
     stripped = text.strip()
     peer_id = message_field(command_message, "peer_id", config.CHAT_PEER_ID)
-    start_match = re.fullmatch(r"/номинация\s*\+\s*(.+)", stripped, re.IGNORECASE)
+    start_match = re.fullmatch(r"/номинация(?:\s*\+\s*|\s+)(.+)", stripped, re.IGNORECASE)
     if start_match:
         if from_id not in config.ADMIN_IDS:
             if command_message is not None:
@@ -2288,12 +2249,12 @@ def handle_admin_ban_command(vk, conn, from_id: int, text: str, now: int) -> boo
         send_bot_message(vk, response, temporary=True, delete_after_seconds=120)
         return True
 
-    match = re.fullmatch(r"/(бан|разбан)\s+\+\s*(.+)", command, re.IGNORECASE)
+    match = re.fullmatch(r"/(бан|разбан)\s+(?:\+\s*)?(.+)", command, re.IGNORECASE)
     if not match:
         send_bot_message(
             vk,
-            "Команды бана:\n/бан + @username — добавить в список и удалить из чата\n"
-            "/разбан + @username — снять бан\n/баны — список банов",
+            "Команды бана:\n/бан @username — добавить в список и удалить из чата\n"
+            "/разбан @username — снять бан\n/баны — список банов",
             temporary=True,
             delete_after_seconds=120,
         )
@@ -2342,10 +2303,10 @@ def handle_manual_premium_command(vk, conn, from_id: int, text: str, now: int) -
         return True
 
     argument = (match.group(1) or "").strip()
-    target_match = re.fullmatch(r"([+-])\s+(.+)", argument)
+    target_match = re.fullmatch(r"(?:([+-])\s+)?(.+)", argument)
     if not target_match:
         send_bot_message(
-            vk, "Формат: /подписка + @username или /подписка - @username",
+            vk, "Формат: /подписка @username или /подписка - @username",
             temporary=True,
         )
         return True
@@ -2426,7 +2387,7 @@ def handle_menu_command(vk, conn, from_id: int, text: str, now: int) -> bool:
         "✨ /токсик + @username — добавить характеристику\n"
         "⭐ /rep @username — повысить репутацию\n"
         "⭐ /rep - @username — понизить репутацию\n"
-        "🦸 /мут + @username — мут Героя или право ранга\n\n"
+        "🦸 /мут @username — мут Героя или право ранга\n\n"
         "Нажми «Руководство», чтобы открыть статью с правилами и командами.",
         keyboard=menu_keyboard(),
         temporary=True,
@@ -2531,7 +2492,7 @@ def record_social_message(vk, conn, user_id: int, message, now: int) -> None:
             send_bot_message(
                 vk,
                 "🎟 Ты получил билет в еженедельную лотерею ASTRA! "
-                "Теперь ты участвуешь в воскресном розыгрыше Don Premium.",
+                "Приз — Don Premium на 3 дня или, если победитель уже Don, право выдать мут на 2 часа.",
                 peer_id=config.CHAT_PEER_ID,
             )
     announce_rank_achievement(vk, user_id, previous_total)
@@ -2560,14 +2521,14 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
             return True
 
     reputation = db.get_reputation(conn, target_id)
-    marriage = db.get_marriage(conn, target_id)
     duel_record = db.get_chat_duel_record(conn, target_id)
-    names = get_user_names(vk, [target_id] + ([marriage[0]] if marriage else []))
+    names = get_user_names(vk, [target_id])
     today = datetime.fromtimestamp(now, config.CHAT_TZ).date()
     stats = db.get_user_profile_stats(conn, target_id, today)
-    donut_premium = db.is_donut_premium_user(conn, target_id)
-    manual_premium_until = db.get_manual_premium_until(conn, target_id)
     characteristics = db.get_user_characteristics(conn, target_id)
+    # Both historical spellings may be present on upgraded servers.
+    if "воздухан" in characteristics:
+        characteristics["вохдухан"] = characteristics.get("вохдухан", 0) + characteristics.pop("воздухан")
 
     def count_label(value: int, singular: str, few: str, many: str) -> str:
         last_two = value % 100
@@ -2577,41 +2538,54 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
         )
         return f"{value} {form}"
 
+    # Keep the profile compact and consistent: one fact per line, no optional
+    # relationship, subscription or historical-date paragraphs.
     lines = [f"👤 {mention(target_id, names.get(target_id))}"]
+    if target_id in config.ADMIN_IDS:
+        lines.append("🛡️ АДМИНИСТРАТОР ЧАТА")
     if weekly_lottery.has_won(conn, target_id):
         lines.append("🏆 Победитель ASTRA WEEKLY лотерея")
-    if target_id in config.ADMIN_IDS:
-        lines.extend(["", "🛡️ АДМИНИСТРАТОР ЧАТА"])
-    if donut_premium:
-        lines.extend([
-            "",
-            "💎 ПОДДЕРЖИВАЕТ @vlgchat",
-            "✨ DON-ПРЕМИУМ АКТИВЕН ✨",
-        ])
+
     lines.extend([
-        "",
         f"⭐ Репутация: {reputation:+d}",
-        format_chat_rank(stats['all_time_messages']),
+        format_chat_rank(stats["all_time_messages"]),
         f"💬 Сообщений за всё время: {stats['all_time_messages']:,}".replace(",", " "),
     ])
+
     nomination_wins = db.get_chat_nomination_wins(conn, target_id)
     if nomination_wins:
         lines.append(
             f"{CHAT_NOMINATION_TITLE} — "
             f"{count_label(nomination_wins, 'победа', 'победы', 'побед')}"
         )
+
+    # Restore the premium block: active status, admin-granted expiry, and
+    # the Don Premium call-to-action for members without premium access.
+    if db.is_premium_user(conn, target_id, now):
+        lines.append("💎 Don Premium: активен")
+        if db.is_donut_premium_user(conn, target_id):
+            lines.append("💎 ПОДДЕРЖИВАЕТ @vlgchat")
+        manual_until = db.get_manual_premium_until(conn, target_id)
+        if manual_until > now:
+            expiry_text = datetime.fromtimestamp(
+                manual_until, config.CHAT_TZ
+            ).strftime("%d.%m.%Y")
+            lines.append(f"📅 Подписка до: {expiry_text}")
+    else:
+        lines.extend([
+            "💎 Don Premium — расширенные возможности чата",
+            "Оформи подписку и получи доступ к дополнительным функциям",
+        ])
+
+    marriage = db.get_marriage(conn, target_id)
     if marriage:
         partner_id, married_at = marriage
-        married_on = datetime.fromtimestamp(married_at, config.CHAT_TZ).strftime("%d.%m.%Y")
-        lines.extend([
-            f"💍 В паре с: {mention(partner_id, names.get(partner_id))}",
-            f"💒 Вместе с: {married_on}",
-        ])
-    if manual_premium_until > now:
-        expires_label = datetime.fromtimestamp(
-            manual_premium_until, config.CHAT_TZ
+        partner_name = mention(partner_id, get_user_names(vk, [partner_id]).get(partner_id))
+        married_on = datetime.fromtimestamp(
+            married_at, config.CHAT_TZ
         ).strftime("%d.%m.%Y")
-        lines.append(f"🎁 Премиум подписка на чат: до {expires_label}")
+        lines.append(f"💍 В паре с: {partner_name} · с {married_on}")
+
     hero_labels = {
         "day": "🏆 Герой дня",
         "week": "👑 Герой недели",
@@ -2619,36 +2593,30 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
         "year": "🌟 Герой года",
     }
     for period_type in ("day", "week", "month", "year"):
-        count, last_key = stats["hero_titles"][period_type]
-        if not count or not last_key:
-            continue
-        if period_type == "month":
-            last_label = datetime.strptime(last_key, "%Y-%m").strftime("%m.%Y")
-        elif period_type == "year":
-            last_label = last_key
-        else:
-            last_label = date.fromisoformat(last_key).strftime("%d.%m.%Y")
-        lines.append(
-            f"{hero_labels[period_type]}: {count_label(count, 'раз', 'раза', 'раз')} "
-            f"(последний: {last_label})"
-        )
+        count, _last_key = stats["hero_titles"][period_type]
+        if count:
+            lines.append(
+                f"{hero_labels[period_type]}: "
+                f"{count_label(count, 'раз', 'раза', 'раз')}"
+            )
+
     lines.extend([
-        "",
         f"⚔️ Дуэли: {duel_record[0]}/{duel_record[1]}",
-        "",
         "📊 АКТИВНОСТЬ",
         f"Сегодня: {count_label(stats['today'], 'сообщение', 'сообщения', 'сообщений')}",
         *([f"За 7 дней: {count_label(stats['last_7_days'], 'сообщение', 'сообщения', 'сообщений')}"] if target_id in config.ADMIN_IDS else []),
-        "",
         "🔥 Самый активный день",
     ])
     if stats["best_day"]:
         best_date = date.fromisoformat(stats["best_day"][0])
         best_date_text = f"{best_date.day} {config.MONTH_NAMES[best_date.month - 1]}"
-        best_messages = count_label(stats["best_day"][1], "сообщение", "сообщения", "сообщений")
+        best_messages = count_label(
+            stats["best_day"][1], "сообщение", "сообщения", "сообщений"
+        )
         lines.append(f"{best_date_text} — {best_messages}")
     else:
-        lines.append("Пока нет сообщений")
+        lines.append("Нет данных")
+
     if characteristics:
         lines.extend(["", "✨ ХАРАКТЕРИСТИКИ"])
         for trait_key, emoji, title in config.CHAT_CHARACTERISTICS:
@@ -2905,16 +2873,14 @@ def handle_king_mute_command(vk, conn, from_id: int, text: str, now: int,
 
 def lottery_announcement_text() -> str:
     return (
-        "🎟 ASTRA — ЕЖЕНЕДЕЛЬНАЯ ЛОТЕРЕЯ\n\n"
-        "Пиши сообщения в социальном чате и получи шанс выиграть Don Premium!\n\n"
+        "🎟 ЛОТЕРЕЯ\n\n"
         "🎫 1 билет за 1 000 засчитываемых текстовых сообщений.\n"
-        "⏱ Новый период: понедельник 00:00 — воскресенье 20:59 МСК.\n"
         "🏆 Розыгрыш: каждое воскресенье в 21:00 МСК.\n"
-        "🎁 Приз: Don Premium на 3 дня.\n\n"
-        "Учитываются только обычные текстовые сообщения длиной от 3 символов. "
-        "Команды, медиа, спам, повторы подряд и сообщения сверх лимита 30 в час не учитываются.\n"
-        "Участие бесплатное. Один участник получает не более одного билета за неделю.\n\n"
-        "Проверь свой прогресс командой /лотерея. Список обладателей билетов — /участники."
+        "🎁 Приз: Don Premium на 3 дня. Если победитель Don — возможность выдать мут на 2 часа.\n\n"
+        "Участие бесплатное. Один билет на участника за неделю. "
+        "Период: понедельник 00:00 — воскресенье 20:59 МСК. Лимит — 30 сообщений в час.\n"
+        "Команды, медиа, короткие сообщения, повторы подряд и сообщения, удалённые за нарушения, не учитываются.\n\n"
+        "Проверь свой прогресс командой /лотерея. Список обладателей билетов: /участники."
     )
 
 
@@ -2944,13 +2910,89 @@ def handle_lottery_command(vk, conn, from_id: int, text: str, now: int) -> bool:
         "🎟 ASTRA — ЛОТЕРЕЯ\n\n"
         f"{state}\n\n"
         f"🏆 Ближайший розыгрыш: {draw_at} МСК\n"
-        "🎁 Приз: Don Premium на 3 дня.\n\n"
+        "🎁 Приз: Don Premium на 3 дня. Если победитель Don — право выдать мут на 2 часа.\n\n"
         "Билет выдаётся автоматически после 1 000 засчитываемых текстовых сообщений. "
         "Один билет на участника за неделю, участие бесплатное.\n"
         "Период: понедельник 00:00 — воскресенье 20:59 МСК. "
         "Лимит — 30 сообщений в час. Команды, медиа, короткие сообщения, "
         "повторы подряд и сообщения, удалённые за нарушения, не учитываются.\n\n"
         "Список обладателей билетов: /участники",
+        peer_id=config.CHAT_PEER_ID,
+    )
+    return True
+
+
+def handle_lottery_bonus_mute_command(vk, conn, from_id: int, text: str, now: int) -> bool:
+    if not re.fullmatch(r"/лотерейныймут(?:\s+.+)?", text.strip(), re.IGNORECASE):
+        return False
+    entitlement = weekly_lottery.bonus_mute_status(conn, from_id, now)
+    if entitlement is None:
+        send_bot_message(vk, "🎟 У тебя нет призового права на мут от ASTRA WEEKLY.", temporary=True)
+        return True
+    if entitlement["used"]:
+        send_bot_message(vk, "🎟 Призовое право уже использовано. Оно одноразовое.", temporary=True)
+        return True
+    if entitlement["expired"]:
+        send_bot_message(vk, "⌛ Срок действия призового мута истёк.", temporary=True)
+        return True
+    if not entitlement["available"]:
+        available_at = datetime.fromtimestamp(
+            int(entitlement["available_from"]), config.CHAT_TZ
+        ).strftime("%d.%m.%Y в %H:%M")
+        send_bot_message(
+            vk, f"⏳ Призовое право станет доступно {available_at} МСК.",
+            temporary=True,
+        )
+        return True
+
+    target_id = resolve_target_user_id(vk, text)
+    if target_id <= 0:
+        send_bot_message(vk, "❗ Укажи участника через @username или @id.", temporary=True)
+        return True
+    if target_id in config.ADMIN_IDS:
+        send_bot_message(vk, "❗ Нельзя применить призовой мут к администратору.", temporary=True)
+        return True
+    if target_id == from_id:
+        send_bot_message(vk, "❗ Нельзя применить призовой мут к самому себе.", temporary=True)
+        return True
+    try:
+        # Queue both one-hour mute segments and spend the entitlement atomically.
+        with db.atomic(conn):
+            conn.execute("SAVEPOINT lottery_bonus_mute")
+            try:
+                queued = apply_mute(
+                    vk, config.CHAT_PEER_ID, target_id, now=now,
+                    reason="Приз ASTRA WEEKLY — мут на 2 часа",
+                    duration_seconds=2 * 60 * 60, hourly_segments=2,
+                )
+                if queued and not weekly_lottery.consume_bonus_mute(
+                    conn, entitlement["period_key"], from_id, target_id, now
+                ):
+                    raise RuntimeError("Lottery bonus mute entitlement was already spent")
+            except Exception:
+                conn.execute("ROLLBACK TO lottery_bonus_mute")
+                raise
+            finally:
+                conn.execute("RELEASE lottery_bonus_mute")
+    except Exception:
+        log.exception("Ошибка применения призового мута ASTRA WEEKLY: winner=%s target=%s",
+                      from_id, target_id)
+        send_bot_message(
+            vk, "⚠️ Не удалось применить призовой мут. Право не должно быть потрачено — сообщи администратору.",
+            temporary=True,
+        )
+        return True
+    if not queued:
+        send_bot_message(
+            vk, "🔇 Участник уже находится под мутом. Призовое право не потрачено.",
+            temporary=True,
+        )
+        return True
+    names = get_user_names(vk, [target_id])
+    send_bot_message(
+        vk,
+        f"🎟 Приз ASTRA WEEKLY использован: {mention(target_id, names.get(target_id))} "
+        "получает мут на 2 часа.",
         peer_id=config.CHAT_PEER_ID,
     )
     return True
@@ -2997,9 +3039,14 @@ def publish_due_lottery_results(vk, conn, timestamp: int) -> None:
                 "🎉 ИТОГИ ЛОТЕРЕИ ASTRA!\n\n"
                 f"🎟 Билеты получили: {draw['ticket_count']} участника\n\n"
                 f"🏆 Победитель: {winner}\n\n"
-                "🎁 Приз: Don Premium на 3 дня!\n\n"
-                "Поздравляем победителя! Спасибо всем за активность и участие.\n"
-                "Следующий розыгрыш начнётся в понедельник — у вас будет новая возможность получить билет!"
+                + (
+                    "🎁 Приз: право выдать одному участнику мут на 2 часа. "
+                    "Использовать в течение следующей недели командой /лотерейныймут @username.\n\n"
+                    if draw.get("prize_type") == "bonus_mute"
+                    else "🎁 Приз: Don Premium на 3 дня!\n\n"
+                )
+                + "Поздравляем победителя! Спасибо всем за активность и участие.\n"
+                + "Следующий розыгрыш начнётся в понедельник — у вас будет новая возможность получить билет!"
             )
         else:
             message = (
@@ -3019,11 +3066,15 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
     if not stripped.startswith("/"):
         return False
 
+    if astra_history.handle_command(conn, from_id, stripped, now):
+        return True
     if astra_ai.handle_command(conn, from_id, stripped, command_message):
         return True
     if handle_manual_premium_command(vk, conn, from_id, stripped, now):
         return True
     if handle_lottery_command(vk, conn, from_id, stripped, now):
+        return True
+    if handle_lottery_bonus_mute_command(vk, conn, from_id, stripped, now):
         return True
     if handle_lottery_participants_command(vk, conn, from_id, stripped, now):
         return True
@@ -3042,8 +3093,6 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
     if handle_menu_command(vk, conn, from_id, stripped, now):
         return True
     if handle_commands_link_command(vk, conn, from_id, stripped, now, command_message):
-        return True
-    if handle_social_poker_promo_command(vk, stripped):
         return True
     if handle_donut_promo_command(vk, from_id, stripped, command_message):
         return True
@@ -3115,6 +3164,13 @@ def process_message(vk, conn, message) -> None:
     now = int(time.time())
 
     if event_field(message, "action") or message_field(message, "out"):
+        return
+
+    if is_moderation_chat(peer_id) and text.strip().casefold() == "/правила":
+        if from_id in config.ADMIN_IDS:
+            send_bot_message(vk, MODERATION_CHAT_RULES_TEXT, peer_id=peer_id)
+        else:
+            delete_message(vk, message)
         return
 
     if is_bot_feature_chat(peer_id) and db.is_chat_blacklisted(conn, from_id):
@@ -3237,163 +3293,7 @@ def pending_rank_mute(conn, user_id, rank_title):
     return False
 
 
-def poker_is_allowed(conn, user_id, now=None):
-    return user_id in config.ADMIN_IDS or db.is_premium_user(conn, user_id, now)
-
-
-def poker_restrict_member(vk, conn, user_id, now=None):
-    """Enforce VK read-only restriction for a non-premium room member."""
-    now = int(time.time()) if now is None else int(now)
-    if poker_is_allowed(conn, user_id, now):
-        return False
-    store = POKER_COMMANDS.store
-    row = store.conn.execute(
-        "SELECT expires_at FROM poker_room_restrictions WHERE user_id=?", (user_id,)
-    ).fetchone()
-    if row and int(row[0]) > now + POKER_RESTRICTION_REFRESH_SECONDS:
-        return True
-    result = vk.messages.changeConversationMemberRestrictions(
-        peer_id=config.POKER_CHAT_PEER_ID, member_ids=str(user_id),
-        action="ro", **{"for": POKER_RESTRICTION_SECONDS}
-    )
-    if isinstance(result, dict):
-        check_embedded_error(result)
-    if not result:
-        raise RuntimeError("VK did not confirm poker room restriction")
-    with store.conn:
-        store.conn.execute(
-            "INSERT INTO poker_room_restrictions(user_id,expires_at) VALUES (?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET expires_at=excluded.expires_at",
-            (user_id, now + POKER_RESTRICTION_SECONDS),
-        )
-    return True
-
-
-def poker_release_member(vk, user_id):
-    """Only release restrictions recorded by this poker module."""
-    store = POKER_COMMANDS.store
-    row = store.conn.execute(
-        "SELECT 1 FROM poker_room_restrictions WHERE user_id=?", (user_id,)
-    ).fetchone()
-    if not row:
-        return
-    result = vk.messages.changeConversationMemberRestrictions(
-        peer_id=config.POKER_CHAT_PEER_ID, member_ids=str(user_id), action="rw"
-    )
-    if isinstance(result, dict):
-        check_embedded_error(result)
-    if not result:
-        raise RuntimeError("VK did not confirm poker room unmute")
-    with store.conn:
-        store.conn.execute(
-            "DELETE FROM poker_room_restrictions WHERE user_id=?", (user_id,)
-        )
-
-
-def poker_reconcile_members(vk, conn):
-    """Periodically restrict non-premiums and release premium/admin users."""
-    offset = 0
-    while True:
-        response = vk.messages.getConversationMembers(
-            peer_id=config.POKER_CHAT_PEER_ID, offset=offset, count=200
-        )
-        items = response.get("items", []) if isinstance(response, dict) else []
-        for member in items:
-            user_id = int(member.get("member_id", 0) or 0)
-            if user_id <= 0:
-                continue
-            try:
-                if poker_is_allowed(conn, user_id):
-                    poker_release_member(vk, user_id)
-                else:
-                    poker_restrict_member(vk, conn, user_id)
-            except Exception:
-                log.exception("Poker room member restriction failed: user=%s", user_id)
-        offset += len(items)
-        if not items or len(items) < 200:
-            break
-
-
-def poker_membership_watchdog(vk):
-    # Use a dedicated moderation database connection in this worker.
-    conn = db.connect()
-    try:
-        while True:
-            try:
-                with POKER_LOCK:
-                    poker_reconcile_members(vk, conn)
-            except Exception:
-                log.exception("Poker room membership scan failed")
-            time.sleep(60)
-    finally:
-        conn.close()
-
-
-def poker_handle_admin_balance(vk, from_id, text):
-    """Only admins can refill an existing wallet at zero chips."""
-    if not text.strip().lower().startswith("/баланс"):
-        return None
-    if from_id not in config.ADMIN_IDS:
-        return "⛔ Команда /баланс доступна только администраторам."
-    match = re.fullmatch(r"/баланс\s+(@[A-Za-z0-9_.]+|@id\d+|\[id\d+\|[^\]]+\])\s+фишки(\d+)", text.strip(), re.I)
-    if not match:
-        return "Использование: /баланс @username фишкиN"
-    user_id = resolve_target_user_id(vk, match.group(1))
-    if user_id <= 0:
-        return "⚠️ Пользователь не найден."
-    try:
-        amount = int(match.group(2))
-        POKER_COMMANDS.store.admin_top_up(
-            config.POKER_CHAT_PEER_ID, user_id, amount, from_id, time.time()
-        )
-    except ValueError as exc:
-        return f"⚠️ {exc}"
-    return f"💰 [id{user_id}|Игрок]: баланс пополнен на {amount} фишек."
-
-
 def handle_new_message(vk, conn, message) -> None:
-    # Dedicated poker room is intentionally isolated from moderation/inbox.
-    peer_id = message_field(message, "peer_id")
-    from_id = message_field(message, "from_id")
-    if config.POKER_CHAT_PEER_ID and peer_id == config.POKER_CHAT_PEER_ID:
-        if POKER_COMMANDS is None or from_id <= 0:
-            return
-        message_id = message_field(message, "id")
-        cmid = message_field(message, "conversation_message_id")
-        if not message_id and not cmid:
-            log.error("Poker event without stable ID; ignored: peer=%s", peer_id)
-            return
-        identity = f"id:{message_id}" if message_id else f"cmid:{cmid}"
-        with POKER_LOCK:
-            if not poker_is_allowed(conn, from_id):
-                # A message may reach Long Poll before VK applies read-only mode.
-                # Remove it immediately and enforce the actual VK restriction.
-                try:
-                    if cmid:
-                        vk.messages.delete(
-                            peer_id=peer_id, cmids=str(cmid), delete_for_all=1
-                        )
-                    else:
-                        vk.messages.delete(
-                            peer_id=peer_id, message_ids=str(message_id), delete_for_all=1
-                        )
-                except Exception:
-                    log.exception("Could not remove non-premium poker message")
-                poker_restrict_member(vk, conn, from_id)
-                return
-            poker_release_member(vk, from_id)
-            text = message_text(message)
-            response = poker_handle_admin_balance(vk, from_id, text)
-            if response is None:
-                kick_target = resolve_target_user_id(vk, text) if re.match(r"^/кик(?:\s|$)", text.strip(), re.I) else None
-                response = POKER_COMMANDS.handle(
-                    from_id, text, f"{peer_id}:{identity}", target_user_id=kick_target
-                )
-            if response and not POKER_COMMANDS.last_public_queued:
-                poker_queue_public(vk, response)
-            else:
-                poker_flush_public(vk)
-        return
     global ACTIVE_CONN
     ACTIVE_CONN = conn
     peer_id = message_field(message, "peer_id")
@@ -3529,6 +3429,10 @@ def execute_operation(vk, conn, row, now):
                 else:
                     db.queue_bot_message(conn, message_id, payload["peer_id"], now + payload["delay"])
             db.finish_operation(conn, row["id"], now)
+    elif row["kind"] == "astra_history":
+        response = astra_history.send_document(vk, payload, row["id"])
+        parse_sent_message(response, payload["peer_id"])
+        db.finish_operation(conn, row["id"], now)
     elif row["kind"] == "delete":
         params = dict(payload["params"])
         # Normalize jobs created before v6 without rewriting their stored payload.
@@ -3641,10 +3545,16 @@ def deliver_outbox(vk, conn, now=None):
             try:
                 payload = json.loads(row['payload'])
                 peer_id = payload.get('peer_id') or payload.get('params', {}).get('peer_id')
-                if peer_id and not is_target_chat(int(peer_id)):
+                private_admin = (row['kind'] == 'astra_history' or
+                                 (row['kind'] == 'send' and payload.get('private_admin')))
+                if private_admin and (not peer_id or int(peer_id) not in config.ADMIN_IDS
+                                      or not 0 < int(peer_id) < CHAT_PEER_START):
+                    db.stop_operation(conn, row['id'], 'Получатель больше не администратор', 'cancelled')
+                    continue
+                if peer_id and not is_target_chat(int(peer_id)) and not private_admin:
                     db.stop_operation(conn, row['id'], 'Чат исключён из текущей конфигурации', 'cancelled')
                     continue
-                if row['kind'] == 'send' and timestamp - row['created_at'] > config.SEND_MAX_AGE_SECONDS:
+                if row['kind'] in {'send', 'astra_history'} and timestamp - row['created_at'] > config.SEND_MAX_AGE_SECONDS:
                     db.stop_operation(conn, row['id'], 'Сообщение устарело до доставки', 'cancelled')
                     continue
                 if row['attempts'] >= config.DELIVERY_MAX_ATTEMPTS:
@@ -3809,6 +3719,14 @@ def scheduler_tick(vk, conn, now=None):
                         log.info("Реклама Don-премиума пропущена: окно отправки прошло (%s)", cursor)
                     elif publish_donut_promo(vk):
                         db.claim_scheduler_event(conn, key, int(now.timestamp()))
+            ad_at = midnight.replace(hour=config.CHAT_AD_HOUR)
+            if cursor.weekday() == config.CHAT_AD_WEEKDAY and cursor == now.date() and lower < ad_at <= now:
+                key = f"chat-ad:{cursor.isoformat()}"
+                if not db.scheduler_event_claimed(conn, key):
+                    if now - ad_at > timedelta(minutes=config.DONUT_PROMO_LATE_WINDOW_MINUTES):
+                        db.claim_scheduler_event(conn, key, int(now.timestamp()))
+                    elif publish_chat_ad(vk):
+                        db.claim_scheduler_event(conn, key, int(now.timestamp()))
             monday_noon = midnight.replace(hour=12)
             if cursor.weekday() == 0 and lower < monday_noon <= now:
                 start_date = cursor - timedelta(days=7)
@@ -3851,163 +3769,10 @@ def acquire_instance_lock():
     return handle
 
 
-def poker_inline_keyboard():
-    """Inline controls in the public poker chat, based on current table state."""
-    def btn(label, command, color="secondary"):
-        return {
-            "action": {"type": "callback", "label": label,
-                       "payload": json.dumps({"astra_poker": command}, ensure_ascii=False)},
-            "color": color,
-        }
-
-    _, table = POKER_COMMANDS.store.load(config.POKER_CHAT_PEER_ID)
-    stage = table.stage if table is not None else "waiting"
-    rows = []
-    if stage in ("preflop", "flop", "turn", "river"):
-        rows.append([btn("❌ Фолд", "/fold", "negative"),
-                     btn("✅ Чек", "/check", "positive"),
-                     btn("💰 Колл", "/call", "primary")])
-        if table.turn in table.players:
-            actor = table.players[table.turn]
-            minimum = table.current_bet + table.min_raise
-            maximum = actor.street_bet + actor.stack
-            targets = [minimum, minimum + table.min_raise, minimum + 3 * table.min_raise]
-            valid = sorted(set(value for value in targets if value <= maximum))
-            raise_buttons = [btn(f"📈 {value}", f"/raise {value}") for value in valid[:3]]
-            raise_buttons.append(btn("🔥 Олл-ин", "/allin", "negative"))
-            rows.append(raise_buttons)
-        else:
-            rows.append([btn("🔥 Олл-ин", "/allin", "negative")])
-    else:
-        rows.append([btn("➕ Сесть", "/join", "positive"),
-                     btn("✅ Готов", "/ready", "primary"),
-                     btn("↩️ Не готов", "/unready")])
-        if stage == "waiting" and not (table and table.next_hand_deadline):
-            rows.append([btn("▶️ Начать", "/start", "positive"),
-                         btn("🚪 Выйти", "/leave", "negative")])
-        else:
-            rows.append([btn("🚪 Выйти", "/leave", "negative")])
-    rows.append([btn("♠ Стол", "/table")])
-    return json.dumps({"inline": True, "buttons": rows}, ensure_ascii=False)
-
-
-def poker_handle_button(vk, conn, event):
-    """Handle a VK callback in the public poker conversation only."""
-    obj = event_object(event)
-    peer_id = event_field(obj, "peer_id")
-    if peer_id != config.POKER_CHAT_PEER_ID or POKER_COMMANDS is None:
-        return
-    user_id = event_field(obj, "user_id")
-    event_id = event_field(obj, "event_id")
-    payload = event_field(obj, "payload", {})
-    try:
-        if isinstance(payload, str):
-            payload = json.loads(payload)
-        command = payload.get("astra_poker") if isinstance(payload, dict) else None
-        allowed = {"/join", "/ready", "/unready", "/start",
-                   "/leave", "/fold", "/check", "/call", "/allin", "/table"}
-        is_raise = (isinstance(command, str) and
-                    re.fullmatch(r"/raise [1-9][0-9]{0,11}", command) is not None)
-        if not isinstance(user_id, int) or user_id <= 0 or (command not in allowed and not is_raise):
-            notice = "Недопустимое действие"
-        else:
-            with POKER_LOCK:
-                if not poker_is_allowed(conn, user_id):
-                    notice = "Доступ к покеру ограничен"
-                else:
-                    POKER_COMMANDS.last_public_queued = False
-                    response = POKER_COMMANDS.handle(
-                        user_id, command, f"callback:{peer_id}:{event_id}"
-                    )
-                    if response and POKER_COMMANDS.last_public_queued:
-                        poker_flush_public(vk)
-                        notice = "Действие выполнено"
-                    elif response and response.startswith("⚠️"):
-                        notice = response[:120]
-                    elif response:
-                        # Read-only actions return a response without storing it.
-                        poker_queue_public(vk, response)
-                        notice = "Готово"
-                    else:
-                        notice = "Принято. Ожидайте следующую раздачу."
-    except Exception:
-        log.exception("Poker callback failed")
-        notice = "Ошибка обработки кнопки"
-    try:
-        vk.messages.sendMessageEventAnswer(
-            event_id=event_id, user_id=user_id, peer_id=peer_id,
-            event_data=json.dumps({"type": "show_snackbar", "text": notice}, ensure_ascii=False),
-        )
-    except Exception:
-        log.exception("Poker callback answer failed")
-
-
-def poker_queue_public(vk, message):
-    """Persist chat response before attempting VK delivery."""
-    from secrets import randbelow
-    if POKER_COMMANDS is None:
-        return
-    POKER_COMMANDS.store.enqueue_public(
-        config.POKER_CHAT_PEER_ID, randbelow(2147483647) + 1, message
-    )
-    poker_flush_public(vk)
-
-
-def poker_flush_public(vk):
-    if POKER_COMMANDS is None:
-        return
-    store = POKER_COMMANDS.store
-    for job_id, random_id, message in store.pending_public(config.POKER_CHAT_PEER_ID):
-        try:
-            vk.messages.send(
-                peer_id=config.POKER_CHAT_PEER_ID,
-                random_id=random_id,
-                message=message,
-                keyboard=poker_inline_keyboard(),
-            )
-        except Exception:
-            log.exception("Poker public message delivery failed; will retry")
-            break
-        store.mark_public_delivered(job_id)
-
-
-def poker_turn_watchdog(vk):
-    while True:
-        time.sleep(2)
-        if POKER_COMMANDS is None:
-            continue
-        try:
-            with POKER_LOCK:
-                POKER_COMMANDS.last_public_queued = False
-                recovery = POKER_COMMANDS.recover_delivery()
-                if recovery and not POKER_COMMANDS.last_public_queued:
-                    poker_queue_public(vk, recovery)
-                next_response = POKER_COMMANDS.process_next_hand()
-                if next_response and not POKER_COMMANDS.last_public_queued:
-                    poker_queue_public(vk, next_response)
-                lobby_response = POKER_COMMANDS.process_expired_lobby()
-                if lobby_response and not POKER_COMMANDS.last_public_queued:
-                    poker_queue_public(vk, lobby_response)
-                response = POKER_COMMANDS.process_expired_turn()
-                if response and not POKER_COMMANDS.last_public_queued:
-                    poker_queue_public(vk, response)
-                else:
-                    poker_flush_public(vk)
-        except Exception:
-            log.exception("Poker turn watchdog failed")
-
-
 def run_forever() -> None:
-    global ACTIVE_CONN, POKER_COMMANDS
+    global ACTIVE_CONN
     instance_lock = acquire_instance_lock()
     conn = db.connect()
-    if config.POKER_CHAT_PEER_ID:
-        poker_store = PokerStore(config.BASE_DIR / "poker.db")
-        POKER_COMMANDS = PokerCommands(
-            poker_store, config.POKER_CHAT_PEER_ID,
-            initial_chips=lambda user_id: min(1_000_000_000, max(0, db.get_reputation(conn, user_id)) * 1000),
-        )
-        log.info("Poker room enabled: peer_id=%s", config.POKER_CHAT_PEER_ID)
     ACTIVE_CONN = conn
 
     log.info("База готова: %s", config.DB_PATH)
@@ -4024,24 +3789,6 @@ def run_forever() -> None:
         session=TimeoutSession(),
     )
     vk = session.get_api()
-    if POKER_COMMANDS is not None:
-        POKER_COMMANDS.private_delivery = VkPrivateCards(vk, config.GROUP_ID)
-        POKER_COMMANDS.get_names = lambda user_ids: get_user_names(vk, user_ids)
-        try:
-            _, table = POKER_COMMANDS.store.load(config.POKER_CHAT_PEER_ID)
-            if table is not None and table.stage in ("preflop", "flop", "turn", "river"):
-                POKER_COMMANDS._deliver_and_report(table)
-        except Exception:
-            log.exception("Poker recovery: private cards remain pending")
-        threading.Thread(
-            target=poker_turn_watchdog, args=(vk,),
-            name="poker-turn-watchdog", daemon=True,
-        ).start()
-        threading.Thread(
-            target=poker_membership_watchdog, args=(vk,),
-            name="poker-membership-watchdog", daemon=True,
-        ).start()
-
     threading.Thread(
         target=chat_blacklist_watchdog,
         args=(vk, conn),
@@ -4096,9 +3843,6 @@ def run_forever() -> None:
                     if message is not None:
                         handle_new_message(vk, conn, message)
 
-                elif (getattr(event, "type", None) == VkBotEventType.MESSAGE_EVENT or
-                      str(getattr(event, "type", "")).lower().endswith("message_event")):
-                    poker_handle_button(vk, conn, event)
                 elif str(getattr(event, "type", "")) == "chat_update":
                     handle_chat_update(vk, event, conn)
                 elif str(getattr(event, "type", "")) in DONUT_EVENT_TYPES:

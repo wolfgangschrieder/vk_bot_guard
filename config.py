@@ -58,16 +58,6 @@ if BLOCKLIST_CHAT_PEER_ID and BLOCKLIST_CHAT_PEER_ID < 2_000_000_000:
         "BLOCKLIST_CHAT_PEER_ID должен быть peer_id VK-беседы или 0 для отключения."
     )
 
-try:
-    POKER_CHAT_PEER_ID = int(os.getenv("POKER_CHAT_PEER_ID", "0").strip() or "0")
-except ValueError as exc:
-    raise SystemExit("POKER_CHAT_PEER_ID должен быть целым числом.") from exc
-if POKER_CHAT_PEER_ID and (
-    POKER_CHAT_PEER_ID < 2_000_000_000
-    or POKER_CHAT_PEER_ID in {CHAT_PEER_ID, MODERATION_CHAT_PEER_ID}
-):
-    raise SystemExit("POKER_CHAT_PEER_ID должен быть отдельной VK-беседой или 0.")
-
 ADMIN_IDS = {
     int(part.strip())
     for part in os.getenv("ADMIN_IDS", "").split(",")
@@ -80,7 +70,7 @@ BLOCKED_USER_IDS = {
     if part.strip().isdigit()
 }
 
-RATE_LIMIT_SECONDS = 60 * 60
+RATE_LIMIT_SECONDS = 10 * 60
 MUTE_SECONDS = 60 * 60
 PROFILE_DAILY_LIMIT_REGULAR = 2
 PROFILE_DAILY_LIMIT_PREMIUM = 5
@@ -97,6 +87,8 @@ MORNING_POST_HOUR = 8
 MORNING_POST_LATE_WINDOW_MINUTES = 30
 MORNING_CONTENT_HISTORY_DAYS = 30
 DONUT_PROMO_HOUR = 12
+CHAT_AD_WEEKDAY = 1  # Tuesday
+CHAT_AD_HOUR = 15
 DONUT_PROMO_LATE_WINDOW_MINUTES = 30
 RULES_POST_HOUR = 13
 RULES_POST_LATE_WINDOW_MINUTES = 30
@@ -180,7 +172,7 @@ POLITICAL_TERMS = (
 )
 
 LIMIT_MUTE_REASON = (
-    "⏳ Лимит: 1 сообщение в час. Сообщение удалено, доступ ограничен на 1 час."
+    "⏳ Лимит: 1 сообщение в 10 минут. Сообщение удалено, доступ ограничен на 1 час."
 )
 
 PROSTITUTION_MUTE_REASON = (
@@ -315,7 +307,7 @@ CHAT_CHARACTERISTICS = (
     ("мажор", "💸", "Мажор"),
     ("анимэшник", "🎌", "Анимэшник"),
     ("тролль", "🧌", "Тролль"),
-    ("вохдухан", "💨", "Вохдухан"),
+    ("вохдухан", "💨", "Воздухан"),
     ("леди", "👒", "Леди"),
     ("красотка", "💄", "Красотка"),
     ("хабалка", "🗣️", "Хабалка"),
@@ -328,6 +320,7 @@ CHAT_CHARACTERISTIC_BY_COMMAND = {
     for command, emoji, title in CHAT_CHARACTERISTICS
 }
 CHAT_CHARACTERISTIC_ALIASES = {
+    "воздухан": "вохдухан",
     "джентельмен": "джентльмен",
     "серцеед": "сердцеед",
     "актёр": "актер",

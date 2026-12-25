@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 APP_DIR="${APP_DIR:-/opt/vk_bot_guard}"
 SERVICE="${SERVICE:-vk-bot-guard}"
-BRANCH="${BRANCH:-feature/weekly-lottery-20261208}"
+BRANCH="${BRANCH:-main}"
 cd "$APP_DIR"
 
 if [[ -n "$(git status --porcelain)" ]]; then
@@ -75,13 +75,13 @@ echo "[4/7] Installing dependencies"
 echo "[5/7] Compiling ASTRA modules"
 "$PYTHON" -m py_compile bot.py database.py astra_memory.py astra_ai.py astra_stt.py
 
-echo "[6/7] Running ASTRA tests"
+echo "[6/7] Running all regression tests"
 VK_TOKEN="${VK_TOKEN:-test-token-no-network}" \
 GROUP_ID="${GROUP_ID:-1}" \
 CHAT_PEER_ID="${CHAT_PEER_ID:-2000000002}" \
 MODERATION_CHAT_PEER_ID="${MODERATION_CHAT_PEER_ID:-2000000001}" \
 CHAT_TIMEZONE="${CHAT_TIMEZONE:-Europe/Moscow}" \
-"$PYTHON" -m unittest discover -s tests -p "test_astra*.py" -v
+"$PYTHON" -m unittest discover -s tests -v
 
 if ! grep -Eq '^DEEPSEEK_API_KEY=.+$' .env; then
   echo "WARNING: DEEPSEEK_API_KEY is not set in .env; archive will work, ASTRA AI requests will report missing key."
