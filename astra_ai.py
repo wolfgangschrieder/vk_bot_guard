@@ -92,6 +92,7 @@ def _enqueue_private(conn, user_id: int, message: str) -> None:
         prefix = f"🜂 ASTRA · {index}/{total}\n\n" if total > 1 else "🜂 ASTRA\n\n"
         db.enqueue(conn, "send", {
             "peer_id": int(user_id),
+            "private_admin": True,
             "message": prefix + chunk,
             "temporary": False,
             "delay": 600,
@@ -191,6 +192,7 @@ def _get_admin_history(admin_id: int) -> list[dict[str, str]]:
     with _HISTORY_LOCK:
         history = _ADMIN_HISTORY.get(int(admin_id), [])
         if history and now - float(history[-1].get("_at", "0")) > HISTORY_TTL_SECONDS:
+            _ADMIN_HISTORY.pop(int(admin_id), None)
             history = []
         return [{"role": item["role"], "content": item["content"]}
                 for item in history if item.get("role") in {"user", "assistant"}]
@@ -397,25 +399,40 @@ def handle_command(conn, from_id: int, text: str, command_message=None) -> bool:
         _enqueue_private(conn, from_id, HELP_TEXT)
         return True
 
+    if str(command.get("query", "")).casefold() == "статус":
+        stats = astra_memory.archive_stats(conn, config.CHAT_PEER_ID)
+        key_ready = bool(os.getenv("DEEPSEEK_API_KEY", "").strip())
+        _enqueue_private(conn, from_id,
+                         f"Сообщений в архиве: {stats['messages']}\n"
+                         f"Участников: {stats['users']}\n"
+                         f"Голосовых расшифровано: {stats['transcripts_done']}\n"
+                         f"DeepSeek API: {'настроен' if key_ready else 'не настроен'}")
+        return True
+
     with _ACTIVE_LOCK:
         if from_id in _ACTIVE_ADMINS:
             _enqueue_private(conn, from_id, "Я ещё работаю над твоим предыдущим запросом. Дождись ответа.")
             return True
         _ACTIVE_ADMINS.add(from_id)
 
-    query = str(command.get("query") or "")
-    run_id = astra_memory.log_ai_run(
-        conn, config.CHAT_PEER_ID, from_id, query,
-        model=MODEL, prompt_version=PROMPT_VERSION,
-        status="queued", request={"query": query, "router": "automatic"},
-    )
-    conn.commit()
-    _enqueue_private(conn, from_id, "Запрос принят. Я определю, нужен ли архив сообщества, и подготовлю ответ.")
-    thread = threading.Thread(
-        target=_run_analysis, args=(run_id, int(from_id), command),
-        name=f"astra-ai-{run_id}", daemon=True,
-    )
-    thread.start()
+    try:
+        query = str(command.get("query") or "")
+        run_id = astra_memory.log_ai_run(
+            conn, config.CHAT_PEER_ID, from_id, query,
+            model=MODEL, prompt_version=PROMPT_VERSION,
+            status="queued", request={"query": query, "router": "automatic"},
+        )
+        conn.commit()
+        _enqueue_private(conn, from_id, "Запрос принят. Я определю, нужен ли архив сообщества, и подготовлю ответ.")
+        thread = threading.Thread(
+            target=_run_analysis, args=(run_id, int(from_id), command),
+            name=f"astra-ai-{run_id}", daemon=True,
+        )
+        thread.start()
+    except Exception:
+        with _ACTIVE_LOCK:
+            _ACTIVE_ADMINS.discard(from_id)
+        raise
     return True
 
 

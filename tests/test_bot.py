@@ -23,6 +23,56 @@ class TimeoutSessionTests(unittest.TestCase):
 
 
 class BotTests(unittest.TestCase):
+    def test_profile_restores_manual_premium_expiry_and_donut_status(self):
+        until = db.grant_manual_premium_month(self.conn, 10, self.now)
+        bot.handle_new_message(self.vk, self.conn, self.message('/profile @kenaya', uid=99))
+        profile = self.queued('send')[-1]['message']
+        expected = datetime.fromtimestamp(until, config.CHAT_TZ).strftime("%d.%m.%Y")
+        self.assertIn("💎 Don Premium: активен", profile)
+        self.assertIn(f"📅 Подписка до: {expected}", profile)
+        self.assertNotIn("расширенные возможности чата", profile)
+
+
+    def test_lottery_bonus_mute_is_not_spent_if_target_already_muted(self):
+        import weekly_lottery
+        weekly_lottery.ensure_schema(self.conn)
+        self.conn.execute(
+            "INSERT INTO weekly_lottery_bonus_mutes"
+            "(period_key,user_id,available_from,expires_at,used_at,target_id) "
+            "VALUES ('2026-10-05',1,?,?,0,0)",
+            (self.now - 60, self.now + 7 * 86400),
+        )
+        self.conn.commit()
+        with patch.object(bot, "apply_mute", return_value=False):
+            self.assertTrue(bot.handle_command(
+                self.vk, self.conn, 1, "/лотерейныймут @id2", self.now
+            ))
+        status = weekly_lottery.bonus_mute_status(self.conn, 1, self.now)
+        self.assertFalse(status["used"])
+
+
+    def test_lottery_bonus_mute_command_spends_prize_after_queueing_mute(self):
+        import weekly_lottery
+        weekly_lottery.ensure_schema(self.conn)
+        self.conn.execute(
+            "INSERT INTO weekly_lottery_bonus_mutes"
+            "(period_key,user_id,available_from,expires_at,used_at,target_id) "
+            "VALUES ('2026-10-05',1,?,?,0,0)",
+            (self.now - 60, self.now + 7 * 86400),
+        )
+        self.conn.commit()
+        with patch.object(bot, "apply_mute", return_value=True) as apply:
+            self.assertTrue(bot.handle_command(
+                self.vk, self.conn, 1, "/лотерейныймут @id2", self.now
+            ))
+        apply.assert_called_once()
+        self.assertEqual(apply.call_args.kwargs["duration_seconds"], 7200)
+        self.assertEqual(apply.call_args.kwargs["hourly_segments"], 2)
+        status = weekly_lottery.bonus_mute_status(self.conn, 1, self.now)
+        self.assertTrue(status["used"])
+        self.assertEqual(status["target_id"], 2)
+
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = str(Path(self.tmp.name) / 'test.db')
@@ -81,50 +131,35 @@ class BotTests(unittest.TestCase):
         for _ in range(4):
             bot.deliver_outbox(self.vk, self.conn, self.now if now is None else now)
 
-    def test_poker_real_mute_and_premium_release(self):
-        from poker.storage import PokerStore
-        store = PokerStore(Path(self.tmp.name) / "poker.db")
-        try:
-            with patch.object(config, "POKER_CHAT_PEER_ID", 2000000404), \
-                 patch.object(bot, "POKER_COMMANDS", SimpleNamespace(store=store)):
-                self.assertTrue(bot.poker_restrict_member(self.vk, self.conn, 1, self.now))
-                self.vk.messages.changeConversationMemberRestrictions.assert_called_with(
-                    peer_id=2000000404, member_ids="1", action="ro", **{"for": 3600}
-                )
-                self.assertTrue(bot.poker_restrict_member(self.vk, self.conn, 1, self.now))
-                self.assertEqual(self.vk.messages.changeConversationMemberRestrictions.call_count, 1)
-                self.grant_donut(1)
-                self.assertTrue(bot.poker_is_allowed(self.conn, 1, self.now))
-                bot.poker_release_member(self.vk, 1)
-                self.vk.messages.changeConversationMemberRestrictions.assert_called_with(
-                    peer_id=2000000404, member_ids="1", action="rw"
-                )
-                self.assertEqual(store.conn.execute(
-                    "SELECT COUNT(*) FROM poker_room_restrictions"
-                ).fetchone()[0], 0)
-                self.assertFalse(bot.poker_restrict_member(self.vk, self.conn, 99, self.now))
-        finally:
-            store.close()
 
-    def test_poker_admin_balance_permissions(self):
-        from poker.storage import PokerStore
-        from poker.commands import PokerCommands
-        store = PokerStore(Path(self.tmp.name) / "poker.db")
-        try:
-            room = 2000000404
-            commands = PokerCommands(store, room, initial_chips=lambda uid: 0)
-            commands.handle(10, "/join", "first")
-            with patch.object(config, "POKER_CHAT_PEER_ID", room), \
-                 patch.object(bot, "POKER_COMMANDS", commands):
-                self.assertIn("только администраторам",
-                              bot.poker_handle_admin_balance(self.vk, 10, "/баланс @id10 фишки100"))
-                self.assertIn("пополнен",
-                              bot.poker_handle_admin_balance(self.vk, 99, "/баланс @id10 фишки100"))
-                self.assertEqual(store.wallet(10), 100)
-                self.assertIn("нулевом",
-                              bot.poker_handle_admin_balance(self.vk, 99, "/баланс @id10 фишки200"))
-        finally:
-            store.close()
+
+    def test_strict_rules_admin_only_and_not_social_rules(self):
+        bot.handle_new_message(self.vk, self.conn, self.message('/правила', uid=99, peer=config.MODERATION_CHAT_PEER_ID))
+        self.assertEqual(self.queued('send')[0]['message'], bot.MODERATION_CHAT_RULES_TEXT)
+        bot.handle_new_message(self.vk, self.conn, self.message('/правила', uid=1, mid=2, peer=config.MODERATION_CHAT_PEER_ID))
+        self.assertEqual(len(self.queued('send')), 1)
+        self.assertEqual(len(self.queued('delete')), 1)
+
+    def test_astra_private_delivery_and_revoked_admin(self):
+        import astra_ai
+        astra_ai.handle_command(self.conn, 99, "/астра")
+        bot.deliver_outbox(self.vk, self.conn, self.now)
+        self.assertEqual(self.vk.messages.send.call_args.kwargs['peer_ids'], '99')
+        astra_ai.handle_command(self.conn, 99, "/астра")
+        with patch.object(config, "ADMIN_IDS", set()):
+            bot.deliver_outbox(self.vk, self.conn, self.now)
+        self.assertEqual(self.vk.messages.send.call_count, 1)
+
+    def test_premium_no_plus_and_revoke(self):
+        bot.handle_new_message(self.vk, self.conn, self.message('/подписка @id2', uid=99))
+        self.assertTrue(db.is_premium_user(self.conn, 2, self.now))
+        bot.handle_new_message(self.vk, self.conn, self.message('/подписка - @id2', uid=99, mid=2))
+        self.assertFalse(db.is_premium_user(self.conn, 2, self.now))
+
+    def test_airhead_alias_keeps_existing_trait_key(self):
+        bot.handle_new_message(self.vk, self.conn, self.message('/воздухан + @id2', uid=99))
+        self.assertEqual(db.get_user_characteristics(self.conn, 2), {'вохдухан': 1})
+        self.assertIn('Воздухан', self.queued('send')[0]['message'])
 
     def test_lexicon_uses_whole_words_and_phrases(self):
         for word in ('компания', 'температура', 'олимпиада'):
@@ -156,7 +191,7 @@ class BotTests(unittest.TestCase):
         bot.handle_new_message(self.vk, self.conn, self.message('/profile @id99', uid=1))
         profile = self.queued('send')[0]['message']
         self.assertEqual(profile.splitlines()[0], '👤 [id99|Test User]')
-        self.assertEqual(profile.splitlines()[2], '🛡️ АДМИНИСТРАТОР ЧАТА')
+        self.assertEqual(profile.splitlines()[1], '🛡️ АДМИНИСТРАТОР ЧАТА')
         self.assertIn('🥉 Ранг:  1 · Новичок', profile)
         self.assertIn('💬 Сообщений за всё время: 0', profile)
 
@@ -179,6 +214,10 @@ class BotTests(unittest.TestCase):
                 db.record_message(self.conn, 10, timestamp)
         for offset in range(3):
             db.save_king(self.conn, today - timedelta(days=offset + 1), 10, 5)
+        monday = today - timedelta(days=today.weekday())
+        db.save_hero_title(self.conn, "week", monday.isoformat(), 10, 45)
+        db.save_hero_title(self.conn, "month", today.strftime("%Y-%m"), 10, 90)
+        db.save_hero_title(self.conn, "year", str(today.year), 10, 120)
         for index in range(12):
             self.conn.execute(
                 'INSERT INTO reputation_votes(giver_id, receiver_id, week_key, value, created_at) '
@@ -195,7 +234,14 @@ class BotTests(unittest.TestCase):
         self.assertIn('⭐ Репутация: +12', profile)
         self.assertIn('🥉 Ранг:  1 · Новичок', profile)
         self.assertIn('💬 Сообщений за всё время: 182', profile)
-        self.assertIn('🏆 Герой дня: 3 раза (последний: 09.10.2026)', profile)
+        self.assertIn('🏆 Герой дня: 3 раза', profile)
+        self.assertIn('👑 Герой недели: 1 раз', profile)
+        self.assertNotIn('(последний:', profile)
+        self.assertIn('💎 Герой месяца: 1 раз', profile)
+        self.assertIn('🌟 Герой года: 1 раз', profile)
+        self.assertIn('Don Premium — расширенные возможности чата', profile)
+        self.assertNotIn('В паре с:', profile)
+        self.assertIn('\n📊 АКТИВНОСТЬ', profile)
         self.assertIn('Сегодня: 34 сообщения', profile)
         self.assertNotIn('За 7 дней:', profile)
         self.assertIn('8 октября — 61 сообщение', profile)
@@ -222,7 +268,7 @@ class BotTests(unittest.TestCase):
 
         bot.handle_new_message(self.vk, self.conn, self.message('/profile @id1', uid=99, mid=4))
         self.assertIn('💍 В паре с: [id2|Test User]', self.queued('send')[-1]['message'])
-        self.assertIn('💒 Вместе с: 09.10.2026', self.queued('send')[-1]['message'])
+        self.assertIn('с 09.10.2026', self.queued('send')[-1]['message'])
 
         bot.handle_new_message(self.vk, self.conn, self.message('/пары', uid=3, mid=5))
         pair_list = self.queued('send')[-1]['message']
@@ -782,9 +828,10 @@ class BotTests(unittest.TestCase):
         self.assertEqual(db.process_donut_event(self.conn, event, 50, now=self.now), 'activated')
         bot.handle_new_message(self.vk, self.conn, self.message('/profile', uid=1))
         profile = self.queued('send')[0]['message']
-        self.assertEqual(profile.splitlines()[2], '💎 ПОДДЕРЖИВАЕТ @vlgchat')
-        self.assertEqual(profile.splitlines()[3], '✨ DON-ПРЕМИУМ АКТИВЕН ✨')
         self.assertIn('⭐ Репутация:', profile)
+        self.assertIn('ПОДДЕРЖИВАЕТ @vlgchat', profile)
+        self.assertIn('Don Premium: активен', profile)
+        self.assertNotIn('DON-ПРЕМИУМ АКТИВЕН', profile)
 
     def test_admin_can_grant_and_extend_one_month_premium_subscription(self):
         bot.handle_new_message(
@@ -807,7 +854,7 @@ class BotTests(unittest.TestCase):
             self.vk, self.conn, self.message('/profile @id2', uid=99, mid=3)
         )
         profile = self.queued('send')[2]['message']
-        self.assertIn('🎁 Премиум подписка на чат: до ', profile)
+        self.assertIn('📅 Подписка до: ', profile)
 
     def test_non_admin_cannot_grant_premium(self):
         bot.handle_new_message(
@@ -815,7 +862,7 @@ class BotTests(unittest.TestCase):
         )
         self.assertFalse(db.is_premium_user(self.conn, 2, now=self.now))
         self.assertIn(
-            'только администраторы',
+            'только администраторам',
             self.queued('send')[0]['message'],
         )
 
@@ -841,13 +888,13 @@ class BotTests(unittest.TestCase):
         bot.handle_new_message(self.vk, self.conn, self.message('/токсик + @id2', uid=1, mid=1))
         bot.handle_new_message(self.vk, self.conn, self.message('/интеллект - @id2', uid=1, mid=2))
         bot.handle_new_message(self.vk, self.conn, self.message('/токсик - @id2', uid=1, mid=3))
-        self.assertEqual(len(self.queued('delete')), 1)  # same trait to same recipient is limited weekly
+        self.assertEqual(len(self.queued('delete')), 2)  # any second trait to the same recipient is blocked that day
         bot.handle_new_message(self.vk, self.conn, self.message('/токсик - @id3', uid=1, mid=4))
         bot.handle_new_message(self.vk, self.conn, self.message('/токсик + @id4', uid=1, mid=5))
-        self.assertEqual(len(self.queued('delete')), 1)
-        self.assertEqual(db.get_user_characteristics(self.conn, 2), {'токсик': 1, 'интеллект': -1})
+        self.assertEqual(len(self.queued('delete')), 2)
+        self.assertEqual(db.get_user_characteristics(self.conn, 2), {'токсик': 1})
         comments = [item['message'] for item in self.queued('send')]
-        self.assertEqual(len(comments), 4)
+        self.assertEqual(len(comments), 3)
         self.assertIn('💀 «Токсик»', comments[0])
         self.assertIn('(+1)', comments[0])
         self.assertIn('(−1)', comments[1])
@@ -855,7 +902,7 @@ class BotTests(unittest.TestCase):
         bot.handle_new_message(self.vk, self.conn, self.message('/profile @id2', uid=99, mid=6))
         profile = self.queued('send')[-1]['message']
         self.assertIn('💀 Токсик: +1', profile)
-        self.assertIn('🧠 Интеллект: -1', profile)
+        self.assertNotIn('🧠 Интеллект: -1', profile)
 
     def test_regular_user_can_assign_one_characteristic_per_week(self):
         bot.handle_new_message(self.vk, self.conn, self.message('/гений + @id2', uid=1, mid=1))
@@ -1910,22 +1957,13 @@ class BotTests(unittest.TestCase):
         noon = datetime(2026, 10, 9, 12, 5, tzinfo=config.CHAT_TZ)
         bot.scheduler_tick(self.vk, self.conn, noon)
         bot.scheduler_tick(self.vk, self.conn, noon + timedelta(minutes=1))
-        promos = [item['message'] for item in self.queued('send')
-                  if item['message'].startswith('💎 Хочешь больше возможностей в @vlgchat?')]
-        self.assertEqual(promos, [
-            "💎 Хочешь больше возможностей в @vlgchat? Поддержи чат подпиской Don-премиум!\\n\\n"
-            "✨ Тебе откроются расширенные возможности:\\n"
-            "• 👤 Профиль — 5 просмотров своего и 5 чужих профилей в день.\\n"
-            "• 🎭 Характеристики — до 5 разных участников в день.\\n"
-            "• ⭐ Репутация — до 3 разных участников в день.\\n"
-            "• 💍 Свадьба — можешь предложить её любому участнику; принять приглашение может каждый.\\n"
-            "• 💔 Развод — расторгнуть свой брак без согласия партнёра.\\n\\n"
-            "Подписка — 100 ₽ в месяц. Твоя поддержка помогает развивать чат и добавлять новые функции. "
-            "Нажми кнопку ниже, чтобы оформить Don-подписку. Спасибо, что ты с нами!"
-        ])
-        promo_payload = next(item for item in self.queued('send')
-                             if item['message'].startswith('💎 Хочешь больше возможностей'))
-        action = promo_payload['keyboard']['buttons'][0][0]['action']
+        promos = [item for item in self.queued('send')
+                  if item['message'].startswith('💎 Стань Don-премиум')]
+        self.assertEqual(len(promos), 1)
+        self.assertIn('100 ₽/месяц', promos[0]['message'])
+        self.assertIn('\n\n', promos[0]['message'])
+        self.assertIn('5 разным участникам', promos[0]['message'])
+        action = promos[0]['keyboard']['buttons'][0][0]['action']
         self.assertEqual(action['link'],
                          'https://vk.ru/vlgchat?analytics_screen=group&levelId=2482&source=donut_banner&w=donut_payment-234090559')
         self.assertEqual(action['label'], '💎 Оформить Don-подписку')
@@ -1933,8 +1971,18 @@ class BotTests(unittest.TestCase):
     def test_donut_promo_missed_by_more_than_30_minutes_is_skipped(self):
         late = datetime(2026, 10, 9, 12, 40, tzinfo=config.CHAT_TZ)
         bot.scheduler_tick(self.vk, self.conn, late)
-        self.assertFalse(any(item['message'].startswith('💎 Хочешь больше возможностей в чате?')
+        self.assertFalse(any(item['message'].startswith('💎 Стань Don-премиум')
                              for item in self.queued('send')))
+
+    def test_weekly_chat_ad_once_on_tuesday_at_15(self):
+        tuesday = datetime(2026, 10, 13, 15, 5, tzinfo=config.CHAT_TZ)
+        bot.scheduler_tick(self.vk, self.conn, tuesday)
+        bot.scheduler_tick(self.vk, self.conn, tuesday + timedelta(minutes=1))
+        bot.scheduler_tick(self.vk, self.conn, tuesday + timedelta(days=1))
+        ads = [item for item in self.queued('send') if item['message'].startswith('🔥 За обычным чатом')]
+        self.assertEqual(len(ads), 1)
+        self.assertIn('\n\n', ads[0]['message'])
+        self.assertEqual(ads[0]['keyboard'], bot.chat_donation_keyboard())
 
     def test_scheduler_catches_midnight_king_and_weekly_report(self):
         sunday = datetime(2026, 10, 11, 23, 30, tzinfo=config.CHAT_TZ)

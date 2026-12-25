@@ -81,6 +81,16 @@ class AstraMemoryTests(unittest.TestCase):
         context = astra_memory.build_context(self.conn, 2000000002, "встречу")
         self.assertTrue(any("встречу" in row["text"] for row in context))
 
+    def test_context_expands_each_distant_match_without_crossing_period(self):
+        for mid, timestamp, value in [(1, 1000, "встреча"), (2, 1100, "сосед первый"),
+                                      (3, 5000, "встреча"), (4, 5100, "сосед второй"),
+                                      (5, 5200, "вне периода")]:
+            astra_memory.archive(self.conn, {"id": mid, "from_id": 1, "date": timestamp, "text": value}, 2000000002)
+        context = astra_memory.build_context(self.conn, 2000000002, "встреча", end_at=5150)
+        texts = {row["text"] for row in context}
+        self.assertTrue({"сосед первый", "сосед второй"}.issubset(texts))
+        self.assertNotIn("вне периода", texts)
+
     def test_legacy_logger_archive_is_migrated_without_data_loss(self):
         legacy = sqlite3.connect(":memory:")
         legacy.row_factory = sqlite3.Row

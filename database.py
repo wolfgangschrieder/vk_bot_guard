@@ -1487,7 +1487,7 @@ def register_message(
     now: Optional[int] = None,
     defer_mute: bool = False,
 ) -> dict:
-    """Register a message using a sliding one-hour window."""
+    """Register a message using a sliding ten-minute window."""
     now = int(time.time()) if now is None else int(now)
 
     with _lock:
