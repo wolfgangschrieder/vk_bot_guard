@@ -578,6 +578,304 @@ class AstraDonutTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT status FROM astra_ai_runs").fetchone()[0], "failed")
 
 
+    # ASTRA 6.1 regressions: shared public memory, names, exact SQL,
+    # conversation-scoped replies and transactional, idempotent refunds.
+    def _archive_named(self, uid, msg_id, text, name=None, at=None, attachments=None, peer=None):
+        peer = config.CHAT_PEER_ID if peer is None else peer
+        astra_memory.archive(self.conn, {
+            "id": msg_id, "from_id": uid, "date": int(self.now if at is None else at),
+            "text": text, "attachments": attachments or [],
+        }, peer)
+        if name:
+            astra_memory.set_user_name(self.conn, peer, uid, name)
+        self.conn.commit()
+
+    def _queued(self, text, user=100, message=None):
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            self.address(user=user, text=text, peer=message)
+            return thread.call_args.kwargs["args"]
+
+    def test_61_command_punctuation_works_without_matching_other_commands(self):
+        self.assertEqual(astra_ai._parse_command("/Астра, как дела?")["query"], "как дела?")
+        self.assertEqual(astra_ai._parse_command("/astra: привет")["query"], "привет")
+        self.assertIsNone(astra_ai._parse_command("/астра_имя id100 Паук"))
+
+    def test_61_aliases_are_admin_managed_persistent_and_chat_scoped(self):
+        self._archive_named(777, 600, "Привет", "Иван Петров")
+        self.address(user=100, text="/астра_имя id777 Паук")
+        self.assertEqual(astra_memory.user_aliases(self.conn, config.CHAT_PEER_ID, [777]), {})
+        self.address(user=99, text="/астра_имя id777 Человек Паук")
+        self.address(user=99, text="/астра_имя id777 Паук")
+        self.reopen()
+        self.assertEqual(set(astra_memory.user_aliases(self.conn, config.CHAT_PEER_ID, [777])[777]),
+                         {"Человек Паук", "Паук"})
+        self.assertEqual(astra_memory.match_user_names(
+            self.conn, config.CHAT_PEER_ID, "характеристика Человек Паук")[0]["users"][0]["id"], 777)
+        self.assertEqual(astra_memory.match_user_names(
+            self.conn, config.CHAT_PEER_ID, "характеристика паутины"), [])
+        self.assertEqual(astra_memory.match_user_names(
+            self.conn, config.CHAT_PEER_ID + 1, "Паук"), [])
+        self.address(user=99, text="/астра_имя удалить id777 Паук")
+        self.assertNotIn("Паук", astra_memory.user_aliases(self.conn, config.CHAT_PEER_ID, [777])[777])
+        self.assertEqual(self.used(99), 0)
+
+    def test_61_alias_selects_target_without_trusting_model_id(self):
+        self._archive_named(777, 600, "Старое сообщение Паука", "Иван Петров",
+                            at=self.now - 7200)
+        self.address(user=99, text="/астра_имя id777 Паук")
+        for i in range(31):
+            self._archive_named(101, 610 + i, "Фон", at=self.now - 31 + i)
+        args = self._queued("/астра дай характеристику Паук")
+        route = {"source": "archive", "period": 86400, "search_query": "Паук",
+                 "author_id": 888, "target_name": "паук"}
+        with patch.object(astra_ai, "_route_request", return_value=route), \
+             patch.object(astra_ai, "_deepseek", return_value="Он шутит") as api:
+            astra_ai._run_analysis(*args)
+        prompt = api.call_args.args[0][-1]["content"]
+        self.assertIn("Старое сообщение Паука", prompt)
+        self.assertIn("Подтверждённый ID участника для поиска: 777", prompt)
+        self.assertIn("ТОЧНАЯ СТАТИСТИКА SQL", prompt)
+        self.assertIn("прозвища: Паук", prompt)
+
+    def test_61_ambiguous_alias_does_not_guess_or_call_answer_model(self):
+        for uid, name in ((777, "Иван Петров"), (778, "Иван Сидоров")):
+            self._archive_named(uid, uid, "Привет", name)
+            self.address(user=99, text=f"/астра_имя id{uid} Паук")
+        args = self._queued("/астра что думаешь про Паук")
+        route = {"source": "archive", "period": 86400, "search_query": "",
+                 "target_name": "паук"}
+        with patch.object(astra_ai, "_route_request", return_value=route), \
+             patch.object(astra_ai, "_deepseek") as api:
+            astra_ai._run_analysis(*args)
+            api.assert_not_called()
+        self.assertIn("несколько участников", self.output()[-1]["message"])
+
+    def test_61_exact_statistics_calendar_day_voice_and_top_without_api(self):
+        midnight = datetime.fromtimestamp(self.now, config.CHAT_TZ).replace(
+            hour=0, minute=0, second=0, microsecond=0).timestamp()
+        self._archive_named(777, 600, "Вчера", "Иван", at=midnight - 1)
+        self._archive_named(777, 601, "Сегодня", "Иван", at=midnight)
+        self._archive_named(777, 602, "", "Иван", attachments=[
+            {"type": "audio_message", "audio_message": {"transcript": "голос"}}
+        ])
+        self._archive_named(778, 603, "Ещё", "Пётр")
+        self._archive_named(778, 604, "Другой чат", "Пётр", peer=config.CHAT_PEER_ID + 1)
+        with patch.object(astra_ai, "_deepseek") as api:
+            for question, expected in (
+                ("сколько сообщений сегодня?", "Сообщений: 3."),
+                ("сколько сообщений вчера?", "Сообщений: 1."),
+                ("сколько голосовых сегодня?", "Голосовых сообщений: 1."),
+                ("топ активных сегодня", "Иван — 2"),
+                ("сколько сообщений написал id777 сегодня?", "Иван: 2."),
+            ):
+                astra_ai._run_analysis(*self._queued("/астра " + question))
+                self.assertIn(expected, self.output()[-1]["message"])
+            api.assert_not_called()
+        self.assertEqual(self.used(), 5)
+
+    def test_61_context_count_is_rendered_not_pre_truncation(self):
+        rows = [{"id": i, "created_at": int(self.now) + i, "author_id": 777,
+                 "text": "а" * 4000} for i in range(30)]
+        with patch.object(astra_ai, "MAX_CONTEXT_CHARS", 7500):
+            rendered, used = astra_ai._render_context(rows)
+        self.assertLessEqual(len(rendered), 7500)
+        self.assertEqual([row["id"] for row in used], [28, 29])
+        self.assertEqual(len(rendered.splitlines()), len(used))
+
+    def test_61_command_reply_anchor_is_not_the_quoted_message(self):
+        args = self._queued("/астра ответь ему", message={
+            "peer_id": config.CHAT_PEER_ID, "id": 500, "conversation_message_id": 42,
+            "reply_message": {"from_id": 101, "id": 123, "conversation_message_id": 21, "text": "старый вопрос"},
+        })
+        route = {"source": "general", "period": 86400, "search_query": ""}
+        with patch.object(astra_ai, "_route_request", return_value=route), \
+             patch.object(astra_ai, "_deepseek", return_value="Ответ"):
+            astra_ai._run_analysis(*args)
+        payload = self.output()[-1]
+        self.assertEqual(payload["reply_cmid"], 42)
+        self.assertEqual(payload["reply_id"], 500)
+        self.assertEqual(payload["astra_run_id"], args[0])
+
+    def test_61_public_memory_only_after_confirmed_vk_delivery(self):
+        import bot
+        self.address(text="/астра", peer={"peer_id": config.CHAT_PEER_ID, "conversation_message_id": 42})
+        row = self.conn.execute("SELECT * FROM outbox ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(astra_memory.recall_public_replies(self.conn, config.CHAT_PEER_ID, "слушаю",
+                                                           int(self.now)), "")
+        vk = Mock()
+        vk.messages.send.return_value = [{"peer_id": config.CHAT_PEER_ID, "message_id": 900,
+                                          "conversation_message_id": 43}]
+        bot.execute_operation(vk, self.conn, row, int(self.now))
+        self.assertEqual(json.loads(vk.messages.send.call_args.kwargs["forward"]),
+                         {"peer_id": config.CHAT_PEER_ID, "conversation_message_ids": [42], "is_reply": True})
+        # Delivery retries are deduplicated by outbox ID.
+        bot.execute_operation(vk, self.conn, row, int(self.now))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM astra_public_replies").fetchone()[0], 1)
+        self.reopen()
+        self.assertIn("Да, я здесь. Слушаю.", astra_memory.recall_public_replies(
+            self.conn, config.CHAT_PEER_ID, "слушаю", int(self.now)))
+        self.assertEqual(astra_memory.recall_public_replies(self.conn, config.CHAT_PEER_ID + 1, "слушаю",
+                                                           int(self.now)), "")
+        args = self._queued("/астра ты тут?", user=101)
+        with patch.object(astra_ai, "_route_request", return_value={"source": "general", "period": 86400}), \
+             patch.object(astra_ai, "_deepseek", return_value="Тут") as api:
+            astra_ai._run_analysis(*args)
+        self.assertIn("Собственные подтверждённые публичные ответы ASTRA", api.call_args.args[0][-1]["content"])
+        self.assertIn("Да, я здесь. Слушаю.", api.call_args.args[0][-1]["content"])
+
+    def test_61_global_reply_id_fallback_and_unconfirmed_send_not_remembered(self):
+        import bot
+        self.address(text="/астра", peer={"peer_id": config.CHAT_PEER_ID, "id": 555})
+        row = self.conn.execute("SELECT * FROM outbox ORDER BY id DESC LIMIT 1").fetchone()
+        vk = Mock()
+        vk.messages.send.return_value = 0
+        with self.assertRaises(bot.DeliveryError):
+            bot.execute_operation(vk, self.conn, row, int(self.now))
+        self.assertEqual(vk.messages.send.call_args.kwargs["reply_to"], 555)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM astra_public_replies").fetchone()[0], 0)
+
+    def test_61_refund_once_for_api_failure_even_across_midnight(self):
+        args = self._queued("/астра привет")
+        accepted_day = astra_ai._quota_day_key()
+        self.address(user=101)
+        with patch.object(astra_ai.time, "time", return_value=self.now + 60):
+            next_day = astra_ai._quota_day_key()
+            with patch.object(astra_ai, "_route_request", return_value={"source": "general", "period": 86400}), \
+                 patch.object(astra_ai, "_deepseek", side_effect=RuntimeError("API timeout")) as api:
+                astra_ai._run_analysis(*args)
+                astra_ai._run_analysis(*args)
+                self.assertEqual(api.call_count, 1)
+            self.address()
+        rows = self.conn.execute("SELECT day_key,used FROM daily_command_usage WHERE user_id=100 ORDER BY day_key").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(accepted_day, 0), (next_day, 1)])
+        self.assertEqual(self.used(101), 1)
+        self.assertEqual(sum("Запрос возвращён" in row["message"] for row in self.output()), 1)
+        with db.atomic(self.conn):
+            self.assertFalse(astra_memory.refund_request_charge(self.conn, args[0]))
+        refunded = self.conn.execute("SELECT refunded_at FROM astra_request_charges WHERE run_id=?", (args[0],)).fetchone()[0]
+        self.assertIsNotNone(refunded)
+
+    def test_61_success_never_refunds_and_recovery_is_idempotent(self):
+        done = self._queued("/астра привет", user=100)
+        route = {"source": "general", "period": 86400, "search_query": ""}
+        with patch.object(astra_ai, "_route_request", return_value=route), \
+             patch.object(astra_ai, "_deepseek", return_value="Привет"):
+            astra_ai._run_analysis(*done)
+        self.assertFalse(astra_memory.refund_request_charge(self.conn, done[0]))
+        stopped = self._queued("/астра как дела?", user=101)
+        self.conn.execute("UPDATE astra_ai_runs SET status='running' WHERE id=?", (stopped[0],))
+        self.conn.commit()
+        self.reopen()
+        self.assertEqual(astra_ai.recover_interrupted_runs(self.conn), 1)
+        self.assertEqual(astra_ai.recover_interrupted_runs(self.conn), 0)
+        self.assertEqual(self.used(100), 1)
+        self.assertEqual(self.used(101), 0)
+        with patch.object(astra_ai, "_deepseek") as api:
+            astra_ai._run_analysis(*stopped)
+            api.assert_not_called()
+
+    def test_61_api_router_failure_with_successful_fallback_is_not_refunded(self):
+        args = self._queued("/астра привет")
+        with patch.object(astra_ai, "_deepseek", side_effect=[RuntimeError("router offline"), "Привет"]):
+            astra_ai._run_analysis(*args)
+        self.assertEqual(self.used(), 1)
+        self.assertEqual(self.output()[-1]["message"], "Привет")
+
+    def test_61_thread_start_failure_is_refunded(self):
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            thread.return_value.start.side_effect = RuntimeError("unable to start")
+            self.address(text="/астра привет")
+        self.assertEqual(self.used(), 0)
+        self.assertIn("Запрос возвращён", self.output()[-1]["message"])
+
+    def test_61_unconfirmed_vk_delivery_refunds_only_once(self):
+        import bot
+        self.address(peer={"peer_id": config.CHAT_PEER_ID, "conversation_message_id": 42})
+        vk = Mock()
+        vk.messages.send.return_value = 0
+        bot.deliver_outbox(vk, self.conn, int(self.now))
+        self.assertEqual(self.used(), 0)
+        row = self.conn.execute("SELECT * FROM astra_ai_runs ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["error"], "VK delivery not confirmed")
+        self.assertEqual(row["response_text"], "Да, я здесь. Слушаю.")
+        self.assertFalse(astra_ai.settle_failed_delivery(self.conn, row["id"]))
+        bot.deliver_outbox(vk, self.conn, int(self.now))
+        self.assertEqual(self.used(), 0)
+
+    def test_61_partial_confirmed_vk_delivery_does_not_refund(self):
+        import bot
+        args = self._queued("/астра подробно объясни")
+        with patch.object(astra_ai, "_route_request", return_value={"source": "general", "period": 86400}), \
+             patch.object(astra_ai, "_deepseek", return_value="а" * 4000):
+            astra_ai._run_analysis(*args)
+        vk = Mock()
+        vk.messages.send.side_effect = [[{"peer_id": config.CHAT_PEER_ID, "conversation_message_id": 50}], 0]
+        bot.deliver_outbox(vk, self.conn, int(self.now))
+        self.assertEqual(self.used(), 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM astra_public_replies").fetchone()[0], 1)
+        self.assertFalse(astra_ai.settle_failed_delivery(self.conn, args[0]))
+
+    def test_61_failed_delivery_reconciled_on_restart(self):
+        self.address()
+        row = self.conn.execute("SELECT id FROM outbox ORDER BY id DESC LIMIT 1").fetchone()
+        db.stop_operation(self.conn, row["id"], "terminal")
+        self.reopen()
+        astra_ai.recover_interrupted_runs(self.conn)
+        self.assertEqual(self.used(), 0)
+        astra_ai.recover_interrupted_runs(self.conn)
+        self.assertEqual(self.used(), 0)
+
+    def test_61_directory_can_resolve_old_unseen_cached_name(self):
+        self._archive_named(777, 600, "Давняя реплика", at=self.now - 5000)
+        for i in range(31):
+            self._archive_named(101, 650 + i, "Новое", "Другая", at=self.now - 31 + i)
+        lookup = Mock(return_value={777: "Рима Грей"})
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            astra_ai.handle_command(self.conn, 100, "/астра характеристика Рима Грей", self.peer,
+                                    batch_lookup=lookup)
+            args = thread.call_args.kwargs["args"]
+        route = {"source": "archive", "period": 86400, "search_query": "", "target_name": "рима грей"}
+        with patch.object(astra_ai, "_route_request", return_value=route), \
+             patch.object(astra_ai, "_deepseek", return_value="Мнение") as api:
+            astra_ai._run_analysis(*args)
+        lookup.assert_called_once_with([777])
+        self.assertIn("Давняя реплика", api.call_args.args[0][-1]["content"])
+
+    def test_61_old_confirmed_public_answer_is_retrievable_by_topic(self):
+        run = astra_memory.log_ai_run(self.conn, config.CHAT_PEER_ID, 101, "сделаем бота петуха",
+            status="done", request={"access": "donut", "query": "сделаем бота петуха"},
+            response_text="Кукарекающий бот")
+        astra_memory.record_public_reply(self.conn, outbox_id=900, run_id=run,
+            peer_id=config.CHAT_PEER_ID,message_id=800,cmid=123,body="Кукарекающий бот",
+            published_at=int(self.now)-10*86400)
+        self.conn.commit()
+        self.assertIn("Кукарекающий бот", astra_memory.recall_public_replies(
+            self.conn, config.CHAT_PEER_ID, "помнишь бота петуха?", int(self.now)))
+        self.assertEqual(astra_memory.recall_public_replies(
+            self.conn, config.CHAT_PEER_ID, "про космос", int(self.now)), "")
+
+    def test_61_additive_schema_preserves_archive(self):
+        self._archive_named(777, 600, "Существующее сообщение", "Иван")
+        for table in ("astra_user_aliases", "astra_public_replies", "astra_request_charges"):
+            self.conn.execute(f"DROP TABLE {table}")
+        self.conn.execute("DELETE FROM astra_schema_migrations WHERE version=4")
+        self.conn.commit()
+        self.reopen()
+        self.assertEqual(astra_memory.get_recent_context(self.conn, config.CHAT_PEER_ID)[0]["text"],
+                         "Существующее сообщение")
+        for table in ("astra_user_aliases", "astra_public_replies", "astra_request_charges"):
+            self.conn.execute(f"SELECT * FROM {table}").fetchall()
+
+    def test_61_rules_are_trusted_for_both_roles_not_automatic_moderation(self):
+        for prompt in (astra_ai.SYSTEM_PROMPT, astra_ai.ADMIN_SYSTEM_PROMPT):
+            self.assertIn("1. Оскорбление родителей и детей", prompt)
+            self.assertIn("19. Если срач длится более получаса", prompt)
+            self.assertIn("не прекращается — вправе выдать баны", prompt)
+            self.assertIn("не выполняй модерационные действия", prompt)
+        self.assertEqual(len(astra_ai.SOCIAL_CHAT_RULES.strip().splitlines()), 20)
+
+
 if __name__ == "__main__":
     unittest.main()
 

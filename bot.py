@@ -3425,9 +3425,24 @@ def execute_operation(vk, conn, row, now):
         }
         if payload.get("keyboard"):
             send_params["keyboard"] = json.dumps(payload["keyboard"], ensure_ascii=False)
+        # VK conversation-scoped IDs must not be used as global reply_to IDs.
+        if payload.get("reply_cmid"):
+            send_params["forward"] = json.dumps({
+                "peer_id": int(payload["peer_id"]),
+                "conversation_message_ids": [int(payload["reply_cmid"])],
+                "is_reply": True,
+            })
+        elif payload.get("reply_id"):
+            send_params["reply_to"] = int(payload["reply_id"])
         response = vk.messages.send(**send_params)
         message_id, cmid = parse_sent_message(response, payload["peer_id"])
         with db.atomic(conn):
+            if payload.get("astra_run_id") and int(payload["peer_id"]) == int(config.CHAT_PEER_ID):
+                astra_memory.record_public_reply(
+                    conn, outbox_id=row["id"], run_id=payload["astra_run_id"],
+                    peer_id=payload["peer_id"], message_id=message_id, cmid=cmid,
+                    body=payload["message"], published_at=now,
+                )
             if payload["temporary"]:
                 if cmid:
                     db.queue_cleanup(conn, payload["peer_id"], message_id, cmid, now + payload["delay"])
@@ -3547,6 +3562,7 @@ def deliver_outbox(vk, conn, now=None):
     with DELIVERY_LOCK:
         for row in db.due_operations(conn, now):
             timestamp = int(time.time()) if now is None else now
+            payload = {}
             try:
                 payload = json.loads(row['payload'])
                 peer_id = payload.get('peer_id') or payload.get('params', {}).get('peer_id')
@@ -3578,6 +3594,13 @@ def deliver_outbox(vk, conn, now=None):
                 else:
                     log.warning("Действие VK будет повторено: operation=%s kind=%s error=%s", row['id'], row['kind'], label)
                     db.retry_operation(conn, row['id'], label, timestamp)
+            finally:
+                if row["kind"] == "send" and isinstance(payload, dict) and payload.get("astra_run_id"):
+                    try:
+                        # Pending retries and delivered parts are not refunded.
+                        astra_ai.settle_failed_delivery(conn, int(payload["astra_run_id"]))
+                    except Exception:
+                        log.exception("ASTRA: не удалось согласовать доставку запроса")
 
 
 def delivery_watchdog(vk, conn):
@@ -3780,6 +3803,9 @@ def run_forever() -> None:
     conn = db.connect()
     ACTIVE_CONN = conn
 
+    interrupted = astra_ai.recover_interrupted_runs(conn)
+    if interrupted:
+        log.info("ASTRA: завершено прерванных запросов при запуске: %s", interrupted)
     log.info("База готова: %s", config.DB_PATH)
     log.info(
         "Бот запущен: feature_chat=%s, moderation_chat=%s, timezone=%s",
@@ -3876,3 +3902,4 @@ STAT_ACCESS_CACHE = {}
 
 if __name__ == "__main__":
     run_forever()
+

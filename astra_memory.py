@@ -14,7 +14,7 @@ from typing import Any, Iterable
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 MAX_FORWARD_DEPTH = 5
 MAX_JSON_CHARS = 200_000
 
@@ -311,6 +311,37 @@ def ensure_schema(conn) -> None:
             ON astra_messages(peer_id, id);
         CREATE INDEX IF NOT EXISTS idx_astra_ai_runs_user_id
             ON astra_ai_runs(peer_id, requested_by, id);
+        CREATE TABLE IF NOT EXISTS astra_user_aliases (
+            peer_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            alias TEXT NOT NULL,
+            alias_key TEXT NOT NULL,
+            added_by INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(peer_id, user_id, alias_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_astra_alias_lookup
+            ON astra_user_aliases(peer_id, alias_key);
+        CREATE TABLE IF NOT EXISTS astra_public_replies (
+            outbox_id INTEGER PRIMARY KEY,
+            run_id INTEGER NOT NULL,
+            peer_id INTEGER NOT NULL,
+            vk_message_id INTEGER,
+            cmid INTEGER,
+            body TEXT NOT NULL,
+            search_text TEXT NOT NULL,
+            published_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_astra_public_replies_peer
+            ON astra_public_replies(peer_id, published_at, outbox_id);
+        CREATE INDEX IF NOT EXISTS idx_astra_public_replies_run
+            ON astra_public_replies(run_id);
+        CREATE TABLE IF NOT EXISTS astra_request_charges (
+            run_id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            day_key TEXT NOT NULL,
+            refunded_at INTEGER
+        );
         CREATE TABLE IF NOT EXISTS astra_memory_engine_state (
             peer_id INTEGER PRIMARY KEY,
             last_message_id INTEGER NOT NULL DEFAULT 0,
@@ -618,7 +649,7 @@ def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
             filters.append("m.created_at >= ?")
             params.append(int(start_at))
         if end_at is not None:
-            filters.append("m.created_at <= ?")
+            filters.append("m.created_at < ?")
             params.append(int(end_at))
         period_filter = (" AND " + " AND ".join(filters)) if filters else ""
         neighbors = conn.execute(f"""
@@ -695,3 +726,199 @@ def archive_stats(conn, peer_id: int) -> dict:
         "first_at": messages["first_at"],
         "last_at": messages["last_at"],
     }
+
+
+
+def normalized_words(value: str) -> str:
+    """Match whole words, including Cyrillic/ё, without fuzzy identity guesses."""
+    return " ".join(re.findall(r"[^\W_]+", str(value or "").casefold().replace("ё", "е")))
+
+
+def set_user_alias(conn, peer_id: int, user_id: int, alias: str, added_by: int) -> bool:
+    alias = " ".join(str(alias or "").split())
+    key = normalized_words(alias)
+    if not 2 <= len(key) <= 80 or len(alias) > 80:
+        raise ValueError("Прозвище должно содержать от 2 до 80 символов.")
+    if not conn.execute("SELECT 1 FROM astra_users WHERE peer_id=? AND user_id=?",
+                        (peer_id, user_id)).fetchone():
+        raise ValueError("Участник ещё не найден в архиве этого чата.")
+    return bool(conn.execute("""
+        INSERT OR IGNORE INTO astra_user_aliases(peer_id,user_id,alias,alias_key,added_by,created_at)
+        VALUES (?,?,?,?,?,?)
+    """, (peer_id, user_id, alias, key, added_by, int(time.time()))).rowcount)
+
+
+def remove_user_alias(conn, peer_id: int, user_id: int, alias: str) -> bool:
+    return bool(conn.execute("DELETE FROM astra_user_aliases WHERE peer_id=? AND user_id=? AND alias_key=?",
+                             (peer_id, user_id, normalized_words(alias))).rowcount)
+
+
+def user_aliases(conn, peer_id: int, user_ids: Iterable[int]) -> dict[int, list[str]]:
+    ids = sorted(set(int(uid) for uid in user_ids if uid and int(uid) > 0))
+    result: dict[int, list[str]] = {}
+    # SQLite installations can have low parameter limits.
+    for start in range(0, len(ids), 400):
+        batch = ids[start:start + 400]
+        marks = ",".join("?" for _ in batch)
+        for row in conn.execute(f"""
+            SELECT user_id, alias FROM astra_user_aliases
+            WHERE peer_id=? AND user_id IN ({marks}) ORDER BY alias_key
+        """, (peer_id, *batch)):
+            result.setdefault(row["user_id"], []).append(row["alias"])
+    return result
+
+
+def match_user_names(conn, peer_id: int, query: str) -> list[dict]:
+    """Return only actual matched directory entries; preserve ambiguity."""
+    q = normalized_words(query)
+    if not q:
+        return []
+    entries: dict[str, dict[int, str]] = {}
+    users = conn.execute("SELECT user_id,display_name FROM astra_users WHERE peer_id=?", (peer_id,)).fetchall()
+    aliases = user_aliases(conn, peer_id, (row["user_id"] for row in users))
+    for row in users:
+        name = str(row["display_name"] or "")
+        forms = aliases.get(row["user_id"], []) + ([name, name.split()[0]] if name.strip() else [])
+        for form in forms:
+            key = normalized_words(form)
+            if len(key) >= 2 and f" {key} " in f" {q} ":
+                entries.setdefault(key, {})[int(row["user_id"])] = name or form
+    # A full name wins over an overlapping first-name fragment, but not over a
+    # separately occurring mention of the same first name.
+    matches = []
+    spans = []
+    for key, candidates in sorted(entries.items(), key=lambda item: (-len(item[0]), item[0])):
+        hits = [(m.start(), m.end()) for m in re.finditer(r"(?<!\w)" + re.escape(key) + r"(?!\w)", q)]
+        if all(any(a <= x and y <= b for a, b in spans) for x, y in hits):
+            continue
+        spans.extend(hits)
+        matches.append({"name": key, "users": [
+            {"id": uid, "display_name": display} for uid, display in sorted(candidates.items())
+        ]})
+    return matches[:12]
+
+
+def period_statistics(conn, peer_id: int, start_at: int, end_at: int,
+                      author_id: int | None = None) -> dict:
+    """Exact counts of stored incoming records, not moderation activity scores."""
+    args = (int(peer_id), int(start_at), int(end_at), author_id, author_id)
+    where = "peer_id=? AND created_at>=? AND created_at<? AND (? IS NULL OR author_id=?)"
+    row = conn.execute(f"""
+        SELECT COUNT(*) AS messages, COUNT(DISTINCT author_id) AS participants,
+               COUNT(CASE WHEN TRIM(text)<>'' THEN 1 END) AS text_messages,
+               MIN(created_at) AS first_message_at, MAX(created_at) AS last_message_at
+        FROM astra_messages WHERE {where}
+    """, args).fetchone()
+    voice = conn.execute(f"""
+        SELECT COUNT(*) AS voice_messages FROM astra_messages m WHERE {where}
+        AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.attachments_json)
+                     THEN m.attachments_json ELSE '[]' END) a
+                    WHERE CASE WHEN a.type='object' THEN json_extract(a.value,'$.type') END='audio_message')
+    """, args).fetchone()
+    top = conn.execute(f"""
+        SELECT author_id, COUNT(*) AS messages FROM astra_messages
+        WHERE {where} GROUP BY author_id ORDER BY messages DESC, author_id LIMIT 10
+    """, args).fetchall()
+    coverage = conn.execute("SELECT MIN(created_at) FROM astra_messages WHERE peer_id=?", (peer_id,)).fetchone()[0]
+    return {**dict(row), **dict(voice), "top": [dict(item) for item in top],
+            "archive_starts_at": coverage, "start_at": start_at, "end_at": end_at}
+
+
+def record_public_reply(conn, *, outbox_id: int, run_id: int, peer_id: int,
+                        message_id: int, cmid: int, body: str, published_at: int) -> bool:
+    """Only called after VK confirms delivery; duplicate outbox retries are harmless."""
+    if not (message_id > 0 or cmid > 0):
+        return False
+    run = conn.execute("""
+        SELECT command,request_json FROM astra_ai_runs
+        WHERE id=? AND peer_id=? AND status='done'
+          AND CASE WHEN json_valid(request_json)
+              THEN json_extract(request_json,'$.access') END IN ('admin','donut')
+    """, (run_id, peer_id)).fetchone()
+    if not run:
+        return False
+    request = json.loads(run["request_json"])
+    query = str(request.get("query") or run["command"] or "")
+    return bool(conn.execute("""
+        INSERT OR IGNORE INTO astra_public_replies
+        (outbox_id,run_id,peer_id,vk_message_id,cmid,body,search_text,published_at)
+        VALUES (?,?,?,?,?,?,?,?)
+    """, (outbox_id, run_id, peer_id, message_id or None, cmid or None, body,
+          normalized_words(query + " " + body), published_at)).rowcount)
+
+
+def recall_public_replies(conn, peer_id: int, query: str, now: int) -> str:
+    """Recent confirmed public replies + keyword-relevant older replies, across users."""
+    columns = """p.outbox_id,p.published_at,p.body,r.command,r.request_json,
+                 COALESCE(u.display_name,'') AS name"""
+    source = """FROM astra_public_replies p JOIN astra_ai_runs r ON r.id=p.run_id
+                AND r.peer_id=p.peer_id
+                LEFT JOIN astra_users u ON u.peer_id=p.peer_id AND u.user_id=r.requested_by"""
+    recent = conn.execute(f"""SELECT {columns} {source}
+        WHERE p.peer_id=? AND p.published_at>=?
+        ORDER BY p.published_at DESC,p.outbox_id DESC LIMIT 8""", (peer_id, now - 3600)).fetchall()
+    stop_words = {"астра", "что", "как", "это", "мне", "тебе", "твой", "тебя", "про", "свои",
+                  "свое", "почему", "скажи", "помнишь", "расскажи", "было", "сегодня", "чат", "чате"}
+    terms = list(dict.fromkeys(w for w in normalized_words(query).split()
+                              if len(w) >= 3 and w not in stop_words))[:8]
+    rows = {row["outbox_id"]: row for row in recent}
+    if terms:
+        # Search the full stored public archive, not only the latest N replies.
+        criteria = " OR ".join("(' ' || p.search_text || ' ') LIKE ?" for _ in terms)
+        patterns = [f"% {term} %" for term in terms]
+        relevant = conn.execute(f"""SELECT {columns} {source}
+            WHERE p.peer_id=? AND ({criteria})
+            ORDER BY p.published_at DESC,p.outbox_id DESC LIMIT 24""", (peer_id, *patterns)).fetchall()
+        older = sorted(relevant, key=lambda r: (
+            len(set(terms) & set(normalized_words(r["command"] + " " + r["body"]).split())),
+            r["published_at"], r["outbox_id"]), reverse=True)
+        for row in older:
+            if row["outbox_id"] not in rows:
+                rows[row["outbox_id"]] = row
+                if len(rows) >= len(recent) + 4:
+                    break
+    records = []
+    for row in sorted(rows.values(), key=lambda r: (r["published_at"], r["outbox_id"])):
+        request = json.loads(row["request_json"])
+        records.append({"published_at": row["published_at"], "author_of_question": row["name"] or "участник",
+                        "question": str(request.get("query") or row["command"])[:160],
+                        "astra_reply": row["body"][:280]})
+    # Keep valid JSON instead of cutting through text/markup at the limit.
+    while records:
+        rendered = json.dumps(records, ensure_ascii=False)
+        if len(rendered) <= 6000:
+            return rendered
+        # Prefer retaining the newest conversation and the oldest relevant hit.
+        records.pop(1 if len(records) > 2 else 0)
+    return ""
+
+
+def record_request_charge(conn, run_id: int, user_id: int, day_key: str) -> None:
+    conn.execute("INSERT INTO astra_request_charges(run_id,user_id,day_key) VALUES (?,?,?)",
+                 (run_id, user_id, day_key))
+
+
+def refund_request_charge(conn, run_id: int) -> bool:
+    """Must be in the caller's atomic transaction with terminal failure update."""
+    row = conn.execute("""
+        SELECT c.user_id,c.day_key FROM astra_request_charges c
+        JOIN astra_ai_runs r ON r.id=c.run_id AND r.requested_by=c.user_id
+        WHERE c.run_id=? AND c.refunded_at IS NULL AND r.status IN ('queued','running','failed')
+    """, (run_id,)).fetchone()
+    if not row:
+        return False
+    # A unique charge is the idempotency key. Never refund today's counter for
+    # a request accepted yesterday, or create/increment another user's quota.
+    changed = conn.execute("""
+        UPDATE astra_request_charges SET refunded_at=? WHERE run_id=? AND refunded_at IS NULL
+    """, (int(time.time()), run_id)).rowcount
+    if not changed:
+        return False
+    changed = conn.execute("""
+        UPDATE daily_command_usage SET used=used-1
+        WHERE user_id=? AND command='astra' AND day_key=? AND used>0
+    """, (row["user_id"], row["day_key"])).rowcount
+    if not changed:
+        # If historical counter was purged/reset, do not claim a credit was restored.
+        log.warning("ASTRA charge %s has no positive original counter", run_id)
+    return bool(changed)
