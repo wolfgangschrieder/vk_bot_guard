@@ -144,7 +144,7 @@ class BotTests(unittest.TestCase):
         db.enqueue(self.conn, "send", {"peer_id": 99, "private_admin": True, "message": "private", "temporary": False, "delay": 600, "depends_on": None, "keyboard": None})
         bot.deliver_outbox(self.vk, self.conn, self.now)
         self.assertEqual(self.vk.messages.send.call_args.kwargs['peer_ids'], '99')
-        astra_ai.handle_command(self.conn, 99, "/астра")
+        db.enqueue(self.conn, "send", {"peer_id": 99, "private_admin": True, "message": "private", "temporary": False, "delay": 600, "depends_on": None, "keyboard": None})
         with patch.object(config, "ADMIN_IDS", set()):
             bot.deliver_outbox(self.vk, self.conn, self.now)
         self.assertEqual(self.vk.messages.send.call_count, 1)
