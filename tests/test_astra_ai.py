@@ -49,6 +49,16 @@ class AstraAiTests(unittest.TestCase):
         self.assertEqual(route["author_id"], 123)
         self.assertEqual(route["search_query"], "новогодняя встреча")
 
+    def test_router_can_recall_old_chat_events_without_explicit_date(self):
+        payload = {"source": "archive", "all_time": True, "period_seconds": None,
+                   "search_query": "встреча", "author_id": None}
+        with patch.object(astra_ai, "_deepseek", return_value=json.dumps(payload)) as api:
+            route = astra_ai._route_request("помнишь нашу старую шутку про встречу?")
+        self.assertIsNone(route["period"])
+        self.assertEqual(route["source"], "archive")
+        self.assertEqual(route["search_query"], "встреча")
+        self.assertIn("отсылок к старым разговорам", api.call_args.args[0][1]["content"])
+
     def test_route_fallback_keeps_general_questions_out_of_archive(self):
         with patch.object(astra_ai, "_deepseek", side_effect=RuntimeError("offline")):
             general = astra_ai._route_request("объясни квантовую физику")
@@ -349,6 +359,10 @@ class AstraDonutTests(unittest.TestCase):
         messages = post.call_args_list[-1].kwargs["json"]["messages"]
         self.assertEqual(messages[0], {"role": "system", "content": astra_ai.SYSTEM_PROMPT})
         self.assertIn("Не морализируй", messages[0]["content"])
+        self.assertIn("циничная", messages[0]["content"])
+        self.assertIn("собственная позиция", messages[0]["content"])
+        self.assertIn("шаблонных дисклеймеров", messages[0]["content"])
+        self.assertIn("Не выдумывай воспоминания", messages[0]["content"])
         self.assertIn("приватные сведения", messages[0]["content"])
         self.assertIn("Да, я здесь. Слушаю.", [item["content"] for item in messages])
         self.assertIn("очень старое обсуждение встречи", messages[-1]["content"])
