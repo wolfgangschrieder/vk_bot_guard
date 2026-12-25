@@ -10,7 +10,7 @@ import astra_stt
 
 class AstraAiTests(unittest.TestCase):
     def test_parse_universal_command(self):
-        self.assertEqual(astra_ai._parse_command("/астра")["action"], "help")
+        self.assertEqual(astra_ai._parse_command("/астра")["action"], "request")
         self.assertEqual(
             astra_ai._parse_command("/астра что происходит в чате?"),
             {"action": "request", "query": "что происходит в чате?"},
@@ -52,16 +52,25 @@ class AstraAiTests(unittest.TestCase):
         self.assertEqual(general["source"], "general")
         self.assertEqual(archive["source"], "archive")
 
-    def test_admin_help_is_sent_to_private_dm(self):
+    def test_admin_address_is_sent_to_social_chat(self):
         conn = db.connect(":memory:")
         try:
             with patch.object(config, "ADMIN_IDS", {99}):
-                self.assertTrue(astra_ai.handle_command(conn, 99, "/астра"))
+                self.assertTrue(astra_ai.handle_command(conn, 99, "/астра", {"peer_id": config.CHAT_PEER_ID}))
             row = conn.execute("SELECT payload FROM outbox ORDER BY id DESC LIMIT 1").fetchone()
             payload = json.loads(row["payload"])
-            self.assertEqual(payload["peer_id"], 99)
-            self.assertIn("/астра что происходит в чате?", payload["message"])
-            self.assertNotIn("/астра анализ 7д", payload["message"])
+            self.assertEqual(payload["peer_id"], config.CHAT_PEER_ID)
+            self.assertIn("Да, я здесь", payload["message"])
+            self.assertNotIn("private_admin", payload)
+        finally:
+            conn.close()
+
+    def test_other_chat_is_silent(self):
+        conn = db.connect(":memory:")
+        try:
+            with patch.object(config, "ADMIN_IDS", {99}):
+                self.assertTrue(astra_ai.handle_command(conn, 99, "/астра", {"peer_id": config.CHAT_PEER_ID + 1}))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
         finally:
             conn.close()
 
@@ -69,7 +78,7 @@ class AstraAiTests(unittest.TestCase):
         conn = db.connect(":memory:")
         try:
             with patch.object(config, "ADMIN_IDS", {99}):
-                self.assertTrue(astra_ai.handle_command(conn, 100, "/астра привет"))
+                self.assertTrue(astra_ai.handle_command(conn, 100, "/астра привет", {"peer_id": config.CHAT_PEER_ID}))
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
         finally:
             conn.close()
