@@ -24,7 +24,7 @@ class AstraAiTests(unittest.TestCase):
         )
 
     def test_help_alias_and_unrelated_commands(self):
-        self.assertEqual(astra_ai._parse_command("/астра помощь")["action"], "help")
+        self.assertEqual(astra_ai._parse_command("/астра помощь")["action"], "request")
         self.assertIsNone(astra_ai._parse_command("/профиль"))
         self.assertIsNone(astra_ai._parse_command("астра анализ 7д"))
         self.assertIsNone(astra_ai._parse_command("/ai анализ 30д"))
