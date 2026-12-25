@@ -476,15 +476,40 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
 
 
 
+def _quota_day_key() -> str:
+    return datetime.fromtimestamp(time.time(), config.CHAT_TZ).date().isoformat()
+
+
+def _show_request_usage(conn, user_id: int, access: str) -> None:
+    if access == "admin":
+        _enqueue_public(conn, user_id, "У тебя безлимитный доступ к ASTRA.")
+        return
+    with db._lock:
+        row = conn.execute(
+            "SELECT used FROM daily_command_usage "
+            "WHERE user_id=? AND command=? AND day_key=?",
+            (user_id, DONUT_USAGE_COMMAND, _quota_day_key()),
+        ).fetchone()
+        used = int(row["used"]) if row else 0
+    remaining = max(0, DONUT_DAILY_LIMIT - used)
+    _enqueue_public(conn, user_id,
+                    f"ASTRA: сегодня использовано {used} из {DONUT_DAILY_LIMIT} запросов.\n"
+                    f"Осталось: {remaining}.")
+
+
 def handle_command(conn, from_id: int, text: str, command_message=None) -> bool:
-    command = _parse_command(text)
-    if command is None:
+    usage_command = str(text or "").strip().casefold() == "/запросы"
+    command = None if usage_command else _parse_command(text)
+    if command is None and not usage_command:
         return False
     if not isinstance(command_message, dict) or command_message.get("peer_id") != config.CHAT_PEER_ID:
         return True
     from_id = int(from_id)
     access = "admin" if from_id in config.ADMIN_IDS else "donut"
     if not _has_access(conn, from_id, access):
+        return True
+    if usage_command:
+        _show_request_usage(conn, from_id, access)
         return True
     if access == "donut" and len(text) > DONUT_MAX_INPUT_CHARS:
         _enqueue_public(conn, from_id, "Слишком длинное сообщение. Максимум 1000 символов.")
@@ -512,7 +537,7 @@ def handle_command(conn, from_id: int, text: str, command_message=None) -> bool:
             if not _has_access(conn, from_id, access):
                 return True
             if access == "donut":
-                day_key = datetime.fromtimestamp(time.time(), config.CHAT_TZ).date().isoformat()
+                day_key = _quota_day_key()
                 if not db.try_consume_daily_command(
                     conn, from_id, DONUT_USAGE_COMMAND, day_key, DONUT_DAILY_LIMIT
                 ):

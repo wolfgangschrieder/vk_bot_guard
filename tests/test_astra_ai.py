@@ -184,6 +184,55 @@ class AstraDonutTests(unittest.TestCase):
         self.assertEqual(self.output()[-1]["message"], "Да, я здесь. Слушаю.")
         self.assertTrue(all(item["peer_id"] == config.CHAT_PEER_ID for item in self.output()))
 
+    def test_requests_reads_current_user_quota_without_consuming_or_calling_api(self):
+        with patch.object(astra_ai, "_deepseek") as api, \
+             patch.object(astra_ai.threading, "Thread") as thread:
+            self.address(text="/запросы")
+            self.assertIn("0 из 10", self.output()[-1]["message"])
+            for _ in range(3):
+                self.address()
+            self.address(user=101)
+            self.reopen()
+            self.address(text="/ЗАПРОСЫ")
+            self.assertEqual(self.output()[-1]["message"],
+                             "ASTRA: сегодня использовано 3 из 10 запросов.\nОсталось: 7.")
+            self.address(user=101, text="/запросы")
+            self.assertIn("1 из 10", self.output()[-1]["message"])
+            self.assertEqual(self.used(), 3)
+            self.assertEqual(self.used(101), 1)
+            api.assert_not_called()
+            thread.assert_not_called()
+
+    def test_requests_after_exhaustion_and_midnight_and_while_busy(self):
+        for _ in range(10):
+            self.address()
+        astra_ai._ACTIVE_ADMINS.add(100)
+        self.address(text="/запросы")
+        self.assertIn("10 из 10", self.output()[-1]["message"])
+        self.assertIn("Осталось: 0.", self.output()[-1]["message"])
+        self.assertEqual(self.used(), 10)
+        with patch.object(astra_ai.time, "time", return_value=self.now + 60):
+            self.address(text="/запросы")
+            self.assertIn("0 из 10", self.output()[-1]["message"])
+            self.assertIn("Осталось: 10.", self.output()[-1]["message"])
+        self.assertEqual(self.used(), 10)
+
+    def test_requests_only_allows_active_premium_and_admin_in_social_chat(self):
+        db.grant_manual_premium_month(self.conn, 102, self.now)
+        self.donut_event(101, "expired")
+        for user in (101, 103):
+            self.address(user=user, text="/запросы")
+        self.address(text="/запросы", peer={"peer_id": config.MODERATION_CHAT_PEER_ID})
+        self.assertEqual(self.output(), [])
+        self.address(user=102, text="/запросы")
+        self.assertIn("0 из 10", self.output()[-1]["message"])
+        self.assertEqual(self.used(102), 0)
+        self.address(user=99, text="/запросы")
+        self.assertIn("безлимитный", self.output()[-1]["message"])
+        self.assertEqual(self.used(99), 0)
+        self.assertTrue(all(item["peer_id"] == config.CHAT_PEER_ID for item in self.output()))
+        self.assertFalse(self.address(text="/запросы id101"))
+
     def test_admin_unlimited_and_inactive_or_expired_silent(self):
         db.grant_manual_premium_month(self.conn, 102, self.now)
         db.revoke_manual_premium(self.conn, 102, self.now)
