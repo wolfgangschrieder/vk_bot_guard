@@ -3071,7 +3071,9 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
         return True
     if astra_personal_memory.handle_command(conn, from_id, stripped, command_message):
         return True
-    if astra_ai.handle_command(conn, from_id, stripped, command_message):
+    if astra_ai.handle_command(conn, from_id, stripped, command_message,
+                               name_lookup=lambda uid: get_user_names(vk, [uid]).get(uid),
+                               batch_lookup=lambda ids: get_user_names(vk, ids)):
         return True
     if handle_manual_premium_command(vk, conn, from_id, stripped, now):
         return True
