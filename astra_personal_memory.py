@@ -1,4 +1,4 @@
-"""Bounded, consent-aware background memory for the social chat.
+"""Bounded automatic background memory for the social chat with personal opt-out.
 
 Archive delivery and moderation remain independent. All state and cost reservations
 are durable; no SQLite write lock is held during a remote request.
@@ -48,8 +48,12 @@ SYSTEM = """Ты — фоновый модуль памяти ASTRA. Верни 
 выраженные аргументы и позиции. Мнение ASTRA о конкретной реплике или аргументе —
 по существу, отдельно от фактов. Не приписывай мотивы и качества личности.
 Заметки chat только об общих темах без имён, идентификаторов и персональных подробностей.
-Заметки person только о явно обозначенном p-участнике, только по его собственным
-сообщениям, без обобщений о личности; укажи его subject и sources только его сообщений.
+Заметки person создавай автоматически для активных участников с меткой p,
+если их собственные сообщения содержат полезную для будущего общения информацию:
+аргументы, публичные предложения, повторяющиеся темы или значимые эпизоды взаимодействия.
+Не создавай заметку на каждую пустую реплику. Не обобщай личность человека;
+укажи его subject и sources только его собственных сообщений.
+Сообщения без p-метки могут использоваться только для общих, не персональных заметок.
 Не сохраняй адреса, контакты, здоровье, сексуальную жизнь, финансы, убеждения,
 приватные сведения, сведения о несовершеннолетних, пароли, оскорбления и длинные цитаты.
 Используй прежний ключ topic для той же темы; не повторяй уже известное без обновления.
@@ -111,6 +115,16 @@ def _consent(conn, peer, user):
                         (peer, user)).fetchone()
 
 
+def _personal_enabled(setting):
+    # No preference row means automatic memory is enabled. Explicit opt-outs
+    # and clearing cutoffs survive restarts and upgrades.
+    return setting is None or bool(setting["enabled"])
+
+
+def _after_cutoff(setting, field, value):
+    return setting is None or int(value) > int(setting[field])
+
+
 def _set_consent(conn, peer, user, enabled, now):
     # A new opt-in starts at the current cursor: never retroactively build a profile.
     conn.execute("""
@@ -134,11 +148,13 @@ def handle_command(conn, user_id, text, message=None):
     user = int(user_id)
     with db.atomic(conn):
         consent = _consent(conn, peer, user)
-        enabled = bool(consent and consent["enabled"])
+        enabled = _personal_enabled(consent)
         if command == "/память вкл":
             if not enabled:
                 _set_consent(conn, peer, user, True, _now())
-            answer = "Персональная память ASTRA включена. Буду запоминать значимые моменты общения с этого момента."
+                answer = "Персональная память ASTRA включена. Буду запоминать значимые моменты общения с этого момента."
+            else:
+                answer = "Персональная память ASTRA уже включена автоматически."
         elif command in {"/память выкл", "/память очистить"}:
             conn.execute("DELETE FROM astra_memory_insights WHERE peer_id=? AND subject_id=?",
                          (peer, user))
@@ -148,7 +164,7 @@ def handle_command(conn, user_id, text, message=None):
                       " Архив чата и обычная история обращений не удаляются.")
         else:
             answer = ("Персональная память ASTRA: " + ("включена." if enabled else "выключена.") +
-                      "\n/память вкл — разрешить; /память выкл — отключить и очистить;"
+                      "\n/память вкл — включить; /память выкл — отключить и очистить;"
                       "\n/память очистить — начать персональную память заново.")
         db.enqueue(conn, "send", {"peer_id": peer, "message": answer, "temporary": True,
                                  "delay": 120, "depends_on": None, "keyboard": None})
@@ -174,7 +190,7 @@ def _maintenance(conn, peer, now):
 
 def _previous_notes(conn, peer, aliases):
     notes = []
-    # Keep prior context short; only current consented participants.
+    # Keep prior context short; only eligible active participants.
     for user, alias in [(0, "")] + list(aliases.items())[:20]:
         rows = conn.execute(
             "SELECT topic,kind,note FROM astra_memory_insights "
@@ -234,7 +250,7 @@ def _prepare(conn, peer, now):
                 consents[user] = _consent(conn, peer, user)
             consent = consents[user]
             alias = ""
-            if consent and consent["enabled"] and mid > consent["since_message_id"]:
+            if _personal_enabled(consent) and _after_cutoff(consent, "since_message_id", mid):
                 alias = aliases.setdefault(user, f"p{len(aliases)+1}")
             batch.append({"id":mid,"subject":alias,"text":text})
             sources[mid] = user if alias else 0
@@ -335,8 +351,8 @@ def _finish(conn, job, notes, cost, usage, now, error=""):
             for subject,kind,topic,note,ids in notes:
                 if subject:
                     consent = _consent(conn,peer,subject)
-                    if not consent or not consent["enabled"] or min(ids)<=consent["since_message_id"]:
-                        continue  # consent may have been withdrawn while the call was running
+                    if not _personal_enabled(consent) or not _after_cutoff(consent, "since_message_id", min(ids)):
+                        continue  # preference may have changed while the call was running
                 conn.execute("""
                     INSERT INTO astra_memory_insights
                     (peer_id,subject_id,kind,topic,note,source_ids_json,created_at,updated_at)
@@ -403,7 +419,7 @@ def recall(conn, user_id, query, run_id):
     terms = _terms(query)
     with db._lock:
         consent = _consent(conn,peer,user_id)
-        scopes = [0,user_id] if consent and consent["enabled"] else [0]
+        scopes = [0,user_id] if _personal_enabled(consent) else [0]
         notes = []
         for subject in scopes:
             rows = conn.execute("""
@@ -417,16 +433,16 @@ def recall(conn, user_id, query, run_id):
                 notes.append({"scope":"собственное общение" if subject else "чат",
                               "kind":row["kind"],"topic":row["topic"],"note":row["note"]})
         # Existing successful public AI runs provide self-memory without another API call.
-        # Search only the consenting requester's prior exchanges; skip recent six already in dialogue.
+        # Search only the requesting user's public exchanges when memory is enabled; skip recent six.
         old = []
-        if consent and consent["enabled"] and terms:
+        if _personal_enabled(consent) and terms:
             rows = conn.execute("""
                 SELECT command,request_json,response_text FROM astra_ai_runs
                 WHERE peer_id=? AND requested_by=? AND id>? AND id<? AND status='done'
                   AND CASE WHEN json_valid(request_json)
                     THEN json_extract(request_json,'$.access') END IN ('admin','donut')
                 ORDER BY id DESC LIMIT 100 OFFSET 6
-            """, (peer,user_id,consent["since_run_id"],run_id)).fetchall()
+            """, (peer,user_id,consent["since_run_id"] if consent else 0,run_id)).fetchall()
             for row in rows:
                 request = json.loads(row["request_json"])
                 question = _clean(request.get("query") or row["command"],250)
