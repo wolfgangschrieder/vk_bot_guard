@@ -1,4 +1,4 @@
-"""ASTRA: public social-chat dialogue for admins and active VK Donut members."""
+"""ASTRA: public social-chat dialogue for admins and active premium members."""
 from __future__ import annotations
 
 import json
@@ -17,7 +17,7 @@ import config
 import database as db
 
 log = logging.getLogger(__name__)
-PROMPT_VERSION = "astra-chat-4.1"
+PROMPT_VERSION = "astra-chat-4.2"
 API_URL = "https://api.deepseek.com/chat/completions"
 MODEL = os.getenv("ASTRA_DEEPSEEK_MODEL", "deepseek-flash").strip() or "deepseek-flash"
 MAX_CONTEXT_MESSAGES = 450
@@ -306,12 +306,14 @@ def _update_run(conn, run_id: int, status: str, response: str = "", error: str =
 
 
 def _has_access(conn, user_id: int, access: str) -> bool:
+    # Keep the existing "donut" access key for saved history and usage,
+    # but use the same premium predicate as profiles and the other perks.
     return (user_id in config.ADMIN_IDS
-            or (access == "donut" and db.is_donut_premium_user(conn, user_id)))
+            or (access == "donut" and db.is_premium_user(conn, user_id)))
 
 
 def _get_donut_history(conn, user_id: int, before_run_id: int) -> list[dict[str, str]]:
-    # Only this user's completed public Donut exchanges, never other chats or admins' old private runs.
+    # Only this user's completed public premium exchanges, never other chats or admins' old private runs.
     rows = conn.execute("""
         SELECT request_json, response_text FROM astra_ai_runs
         WHERE peer_id=? AND requested_by=? AND id<? AND status='done'

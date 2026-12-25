@@ -23,6 +23,18 @@ class TimeoutSessionTests(unittest.TestCase):
 
 
 class BotTests(unittest.TestCase):
+    def test_astra_manual_premium_command_through_inbox(self):
+        db.grant_manual_premium_month(self.conn, 10, self.now)
+        bot.handle_new_message(self.vk, self.conn, self.message('/астра', uid=10))
+        messages = self.queued('send')
+        self.assertEqual(messages[-1]['message'], 'Да, я здесь. Слушаю.')
+        self.assertEqual(messages[-1]['peer_id'], config.CHAT_PEER_ID)
+        used = self.conn.execute(
+            "SELECT used FROM daily_command_usage WHERE user_id=10 AND command='astra'"
+        ).fetchone()
+        self.assertEqual(used['used'], 1)
+
+
     def test_profile_restores_manual_premium_expiry_and_donut_status(self):
         until = db.grant_manual_premium_month(self.conn, 10, self.now)
         bot.handle_new_message(self.vk, self.conn, self.message('/profile @kenaya', uid=99))
