@@ -459,11 +459,29 @@ class AstraDonutTests(unittest.TestCase):
         self.assertIn("или когда без объяснения", astra_ai.ADMIN_SYSTEM_PROMPT)
         self.assertIn("возвращайся к коротким репликам", astra_ai.ADMIN_SYSTEM_PROMPT)
         self.assertIn("приватные сведения", astra_ai.ADMIN_SYSTEM_PROMPT)
+        self.assertIn('"vk_id": 99', reply_body["messages"][-1]["content"])
         self.assertEqual(reply_body["max_tokens"], 1800)
         self.assertEqual(reply_body["temperature"], 0.75)
         self.assertEqual(reply_body["thinking"], {"type": "disabled"})
         self.assertGreater(len(self.output()[-1]["message"]), 250)
         self.assertEqual(self.used(99), 0)
+
+    def test_speaker_context_resolves_and_caches_name(self):
+        self.conn.execute(
+            "INSERT INTO astra_users(peer_id,user_id,first_seen_at,last_seen_at,message_count) VALUES (?,?,?,?,?)",
+            (config.CHAT_PEER_ID, 99, 1, 1, 1),
+        )
+        self.conn.commit()
+        lookup = Mock(return_value="Гуру Мифический")
+        first = json.loads(astra_ai._speaker_context(self.conn, 99, "admin", lookup))
+        self.assertEqual(first["display_name"], "Гуру Мифический")
+        self.assertEqual(first["vk_id"], 99)
+        self.assertEqual(first["role"], "администратор")
+        self.assertEqual(json.loads(astra_ai._speaker_context(self.conn, 99, "admin", lookup)), first)
+        lookup.assert_called_once_with(99)
+        unknown = json.loads(astra_ai._speaker_context(self.conn, 100, "donut"))
+        self.assertIsNone(unknown["display_name"])
+        self.assertEqual(unknown["role"], "премиум")
 
     def test_worker_checks_paid_access_before_api(self):
         with patch.object(astra_ai.threading, "Thread") as thread:
