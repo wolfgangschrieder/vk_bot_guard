@@ -493,6 +493,78 @@ class AstraDonutTests(unittest.TestCase):
         self.assertIn("Alice (id99): hello", rendered)
         self.assertIn("Bob (id100): world", rendered)
 
+    def test_current_question_is_last_and_other_users_are_background(self):
+        astra_memory.archive(self.conn, {
+            "id": 501, "from_id": 101, "date": int(self.now) - 2,
+            "text": "/астра читаешь голосовые?",
+        }, config.CHAT_PEER_ID)
+        self.conn.commit()
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            self.address(text="/астра спой песню про чат")
+            args = thread.call_args.kwargs["args"]
+        route = {"source": "general", "period": 86400,
+                 "period_label": "сегодня", "search_query": "", "author_id": None}
+        with patch.object(astra_ai, "_route_request", return_value=route), \
+             patch.object(astra_ai, "_deepseek", return_value="Чат гудит, а Астра не спит") as api:
+            astra_ai._run_analysis(*args)
+        messages = api.call_args.args[0]
+        self.assertIn("Не отвечай на чужие предыдущие вопросы", messages[0]["content"])
+        self.assertIn("выдай сам результат", messages[0]["content"])
+        user_message = messages[-1]["content"]
+        self.assertIn("/астра читаешь голосовые?", user_message)
+        self.assertTrue(user_message.endswith('"спой песню про чат"'))
+        self.assertIn('"vk_id": 100', user_message)
+        self.assertEqual(self.used(), 1)
+
+    def test_explicit_author_archive_retrieval_and_context_logging(self):
+        peer = config.CHAT_PEER_ID
+        astra_memory.archive(self.conn, {
+            "id": 601, "from_id": 777, "date": int(self.now) - 5000,
+            "text": "Старое сообщение нужного автора",
+        }, peer)
+        for i in range(31):
+            astra_memory.archive(self.conn, {
+                "id": 602 + i, "from_id": 101, "date": int(self.now) - 90 + i,
+                "text": "Фон другого автора",
+            }, peer)
+        self.conn.commit()
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            self.address(text="/астра что писал id777?")
+            args = thread.call_args.kwargs["args"]
+        route = {"source": "archive", "period": 86400,
+                 "period_label": "сегодня", "search_query": "", "author_id": 888}
+        with patch.object(astra_ai, "_route_request", return_value=route), \
+             patch.object(astra_ai, "_deepseek", return_value="Вот что он обсуждал") as api:
+            astra_ai._run_analysis(*args)
+        self.assertIn("Старое сообщение нужного автора", api.call_args.args[0][-1]["content"])
+        row = self.conn.execute("SELECT * FROM astra_ai_runs ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(row["context_count"], 31)
+        self.assertEqual(row["context_from"], int(self.now) - 5000)
+        meta = json.loads(row["request_json"])["context_selection"]
+        self.assertEqual(meta["recent_count"], 30)
+        self.assertEqual(meta["archive_count"], 1)
+        self.assertTrue(meta["author_filter"])
+
+    def test_recent_context_can_render_voice_transcript(self):
+        text = astra_ai._recent_context_text([{
+            "author_id": 101, "created_at": 1, "text": "",
+            "transcripts": "Я сейчас приду",
+        }])
+        self.assertIn("id101", text)
+        self.assertIn("Расшифровка голосового: Я сейчас приду", text)
+
+    def test_no_archive_match_does_not_claim_archive_is_empty(self):
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            self.address(text="/астра где обсуждали встречу?")
+            args = thread.call_args.kwargs["args"]
+        route = {"source": "archive", "period": 86400,
+                 "period_label": "сегодня", "search_query": "встреча", "author_id": None}
+        with patch.object(astra_ai, "_route_request", return_value=route), \
+             patch.object(astra_ai, "_deepseek", return_value="Пока не нашла") as api:
+            astra_ai._run_analysis(*args)
+        self.assertIn("Это не означает, что архив пуст", api.call_args.args[0][-1]["content"])
+
     def test_worker_checks_paid_access_before_api(self):
         with patch.object(astra_ai.threading, "Thread") as thread:
             self.address(text="/астра привет")
@@ -508,3 +580,4 @@ class AstraDonutTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
