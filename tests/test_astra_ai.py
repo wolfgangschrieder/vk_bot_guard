@@ -412,6 +412,10 @@ class AstraDonutTests(unittest.TestCase):
             self.assertEqual(call.kwargs["json"]["thinking"], {"type": "disabled"})
         messages = post.call_args_list[-1].kwargs["json"]["messages"]
         self.assertEqual(messages[0], {"role": "system", "content": astra_ai.SYSTEM_PROMPT})
+        self.assertIn("250 символов", messages[0]["content"])
+        self.assertNotIn("1000 символов", messages[0]["content"])
+        self.assertEqual(post.call_args_list[-1].kwargs["json"]["max_tokens"], 1200)
+        self.assertEqual(post.call_args_list[-1].kwargs["json"]["temperature"], 0.75)
         self.assertIn("Не морализируй", messages[0]["content"])
         self.assertIn("циничная", messages[0]["content"])
         self.assertIn("собственная позиция", messages[0]["content"])
@@ -430,6 +434,33 @@ class AstraDonutTests(unittest.TestCase):
         self.assertEqual(request["api_calls"][1]["usage"]["prompt_tokens"], 123)
         self.assertEqual(self.output()[-1]["message"], "Да, обсуждали встречу)")
         self.assertEqual(self.used(), 2)
+
+    def test_admin_answer_uses_longer_role_specific_prompt_and_token_limit(self):
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            self.address(user=99, text="/астра подробно объясни идею")
+            args = thread.call_args.kwargs["args"]
+        router = {"source": "general", "period_seconds": 86400, "search_query": "", "author_id": None}
+        responses = []
+        for content in (json.dumps(router), "Развёрнутый ответ. " * 40):
+            response = Mock(status_code=200)
+            response.json.return_value = {"choices": [{"message": {"content": content}}]}
+            responses.append(response)
+        with patch.dict(astra_ai.os.environ, {"DEEPSEEK_API_KEY": "test-key"}), \
+             patch.object(astra_ai.requests, "post", side_effect=responses) as post:
+            astra_ai._run_analysis(*args)
+        self.assertEqual(post.call_count, 2)
+        router_body, reply_body = [call.kwargs["json"] for call in post.call_args_list]
+        self.assertEqual(router_body["max_tokens"], 3500)
+        self.assertEqual(router_body["temperature"], 0.25)
+        self.assertEqual(reply_body["messages"][0]["content"], astra_ai.ADMIN_SYSTEM_PROMPT)
+        self.assertIn("1000 символов", astra_ai.ADMIN_SYSTEM_PROMPT)
+        self.assertNotIn("250 символов", astra_ai.ADMIN_SYSTEM_PROMPT)
+        self.assertIn("приватные сведения", astra_ai.ADMIN_SYSTEM_PROMPT)
+        self.assertEqual(reply_body["max_tokens"], 1800)
+        self.assertEqual(reply_body["temperature"], 0.75)
+        self.assertEqual(reply_body["thinking"], {"type": "disabled"})
+        self.assertGreater(len(self.output()[-1]["message"]), 250)
+        self.assertEqual(self.used(99), 0)
 
     def test_worker_checks_paid_access_before_api(self):
         with patch.object(astra_ai.threading, "Thread") as thread:
