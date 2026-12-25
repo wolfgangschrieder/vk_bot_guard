@@ -73,7 +73,7 @@ echo "[4/7] Installing dependencies"
 "$PYTHON" -m pip install -r requirements.txt
 
 echo "[5/7] Compiling ASTRA modules"
-"$PYTHON" -m py_compile bot.py database.py astra_memory.py astra_ai.py astra_stt.py
+"$PYTHON" -m py_compile bot.py database.py astra_memory.py astra_personal_memory.py astra_ai.py astra_stt.py
 
 echo "[6/7] Running all regression tests"
 VK_TOKEN="${VK_TOKEN:-test-token-no-network}" \

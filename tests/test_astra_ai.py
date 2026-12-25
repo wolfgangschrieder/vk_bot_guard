@@ -385,6 +385,11 @@ class AstraDonutTests(unittest.TestCase):
             "id": 501, "from_id": 4321, "date": int(self.now) - 5,
             "text": "недавнее сообщение другого участника",
         }, config.CHAT_PEER_ID)
+        self.conn.execute(
+            "INSERT INTO astra_memory_insights(peer_id,subject_id,kind,topic,note,source_ids_json,created_at,updated_at) "
+            "VALUES (?,0,'observation','встреча','Память о старой встрече','[]',?,?)",
+            (config.CHAT_PEER_ID,int(self.now),int(self.now)),
+        )
         self.conn.commit()
         with patch.object(astra_ai.threading, "Thread") as thread:
             self.address(text="/астра что обсуждали за всё время?")
@@ -415,6 +420,7 @@ class AstraDonutTests(unittest.TestCase):
         self.assertIn("приватные сведения", messages[0]["content"])
         self.assertIn("Да, я здесь. Слушаю.", [item["content"] for item in messages])
         self.assertIn("очень старое обсуждение встречи", messages[-1]["content"])
+        self.assertIn("Память о старой встрече", messages[-1]["content"])
         self.assertIn("недавнее сообщение другого участника", messages[-1]["content"])
         row = self.conn.execute("SELECT * FROM astra_ai_runs ORDER BY id DESC LIMIT 1").fetchone()
         self.assertEqual(row["status"], "done")

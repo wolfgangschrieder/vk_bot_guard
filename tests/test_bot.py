@@ -23,6 +23,12 @@ class TimeoutSessionTests(unittest.TestCase):
 
 
 class BotTests(unittest.TestCase):
+    def test_astra_memory_optin_through_inbox(self):
+        bot.handle_new_message(self.vk, self.conn, self.message('/память вкл', uid=10))
+        row = self.conn.execute("SELECT enabled FROM astra_memory_consent WHERE user_id=10").fetchone()
+        self.assertEqual(row["enabled"], 1)
+        self.assertIn("включена", self.queued('send')[-1]['message'])
+
     def test_astra_request_counter_through_inbox(self):
         db.grant_manual_premium_month(self.conn, 10, self.now)
         bot.handle_new_message(self.vk, self.conn, self.message('/астра', uid=10))
@@ -2198,7 +2204,8 @@ class BotTests(unittest.TestCase):
              patch.object(bot, 'VkBotLongPoll', FakeLongPoll):
             with self.assertRaises(KeyboardInterrupt):
                 bot.run_forever()
-            self.assertEqual(thread.call_count, 4)
+            self.assertEqual(thread.call_count, 5)
+            self.assertIn("astra-memory-engine", [call.kwargs.get("name") for call in thread.call_args_list])
 
     def operation(self, kind, payload):
         operation_id = db.enqueue(self.conn, kind, payload)
