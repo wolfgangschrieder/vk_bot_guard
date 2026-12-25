@@ -174,8 +174,9 @@ class AstraDonutTests(unittest.TestCase):
         self.assertEqual(self.output()[-1]["message"], "Да, я здесь. Слушаю.")
         self.assertTrue(all(item["peer_id"] == config.CHAT_PEER_ID for item in self.output()))
 
-    def test_admin_unlimited_and_unpaid_manual_and_expired_silent(self):
+    def test_admin_unlimited_and_inactive_or_expired_silent(self):
         db.grant_manual_premium_month(self.conn, 102, self.now)
+        db.revoke_manual_premium(self.conn, 102, self.now)
         self.donut_event(101, "expired")
         for user in (101, 102, 103):
             self.address(user=user)
@@ -185,6 +186,62 @@ class AstraDonutTests(unittest.TestCase):
             self.address(user=99)
         self.assertEqual(self.used(99), 0)
         self.assertEqual(len(self.output()), 12)
+
+    def test_manual_and_lottery_premium_have_same_limit_and_expiry(self):
+        manual_until = db.grant_manual_premium_month(self.conn, 102, self.now)
+        # A lottery award uses the same manual_until field, for a 3-day term.
+        self.conn.execute(
+            "INSERT INTO premium_subscriptions(user_id, manual_until, updated_at) VALUES (?, ?, ?)",
+            (103, int(self.now) + 3 * 86400, int(self.now)),
+        )
+        self.conn.commit()
+        for user in (102, 103):
+            self.assertFalse(db.is_donut_premium_user(self.conn, user))
+            self.assertTrue(db.is_premium_user(self.conn, user, self.now))
+            for _ in range(10):
+                self.address(user=user)
+            self.assertEqual(self.used(user), 10)
+            self.address(user=user)
+            self.assertEqual(self.used(user), 10)
+            self.assertIn("10 обращений", self.output()[-1]["message"])
+        # When the temporary entitlement expires, ASTRA is silent, not just quota-limited.
+        before = len(self.output())
+        with patch.object(astra_ai.time, "time", return_value=manual_until + 1):
+            for user in (102, 103):
+                self.address(user=user)
+        self.assertEqual(len(self.output()), before)
+
+    def test_switching_paid_to_manual_preserves_quota_and_history(self):
+        self.address()
+        self.donut_event(100, "expired")
+        db.grant_manual_premium_month(self.conn, 100, self.now)
+        self.reopen()
+        self.address()
+        self.assertEqual(self.used(), 2)
+        self.assertEqual(len(astra_ai._get_donut_history(self.conn, 100, 9999)), 4)
+
+    def test_manual_premium_worker_can_answer_and_revocation_stops_access(self):
+        db.grant_manual_premium_month(self.conn, 102, self.now)
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            self.address(user=102, text="/астра привет")
+            args = thread.call_args.kwargs["args"]
+        route = {"source": "general", "period": 86400, "period_label": "сегодня",
+                 "search_query": "", "author_id": None}
+        with patch.object(astra_ai, "_route_request", return_value=route), \
+             patch.object(astra_ai, "_deepseek", return_value="Привет)") as api:
+            astra_ai._run_analysis(*args)
+            api.assert_called_once()
+        self.assertEqual(self.output()[-1]["message"], "Привет)")
+        self.assertEqual(self.used(102), 1)
+        with patch.object(astra_ai.threading, "Thread") as thread:
+            self.address(user=102, text="/астра как дела?")
+            args = thread.call_args.kwargs["args"]
+        db.revoke_manual_premium(self.conn, 102, self.now)
+        with patch.object(astra_ai, "_deepseek") as api:
+            astra_ai._run_analysis(*args)
+            api.assert_not_called()
+        self.assertEqual(self.used(102), 2)
+        self.assertEqual(len(self.output()), 1)
 
     def test_cancelled_paid_term_retains_access_until_expiry(self):
         self.donut_event(100, "cancelled")
