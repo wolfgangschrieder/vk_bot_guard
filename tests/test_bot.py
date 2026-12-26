@@ -2206,8 +2206,13 @@ class BotTests(unittest.TestCase):
              patch.object(bot, 'VkBotLongPoll', FakeLongPoll):
             with self.assertRaises(KeyboardInterrupt):
                 bot.run_forever()
-            self.assertEqual(thread.call_count, 5)
+            self.assertEqual(thread.call_count, 6)
             self.assertIn("astra-memory-engine", [call.kwargs.get("name") for call in thread.call_args_list])
+            timeout_workers = [call for call in thread.call_args_list
+                               if call.kwargs.get("name") == "astra-timeout-watchdog"]
+            self.assertEqual(len(timeout_workers), 1)
+            self.assertIs(timeout_workers[0].kwargs["target"], bot.astra_ai.run_timeout_watchdog)
+            self.assertTrue(timeout_workers[0].kwargs["daemon"])
 
     def operation(self, kind, payload):
         operation_id = db.enqueue(self.conn, kind, payload)

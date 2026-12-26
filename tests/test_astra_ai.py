@@ -1,5 +1,7 @@
 import json
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -206,7 +208,7 @@ class AstraDonutTests(unittest.TestCase):
     def test_requests_after_exhaustion_and_midnight_and_while_busy(self):
         for _ in range(10):
             self.address()
-        astra_ai._ACTIVE_ADMINS.add(100)
+        astra_ai._ACTIVE_ADMINS[100] = None
         self.address(text="/запросы")
         self.assertIn("10 из 10", self.output()[-1]["message"])
         self.assertIn("Осталось: 0.", self.output()[-1]["message"])
@@ -317,7 +319,7 @@ class AstraDonutTests(unittest.TestCase):
         self.address(text="/астра " + "я" * 994)
         self.assertIn("1000", self.output()[-1]["message"])
         self.assertEqual(self.used(), 0)
-        astra_ai._ACTIVE_ADMINS.add(100)
+        astra_ai._ACTIVE_ADMINS[100] = None
         self.address(text="/астра привет")
         self.assertIn("предыдущим", self.output()[-1]["message"])
         self.assertEqual(self.used(), 0)
@@ -450,8 +452,10 @@ class AstraDonutTests(unittest.TestCase):
             astra_ai._run_analysis(*args)
         self.assertEqual(post.call_count, 2)
         router_body, reply_body = [call.kwargs["json"] for call in post.call_args_list]
-        self.assertEqual(router_body["max_tokens"], 3500)
+        self.assertEqual(router_body["max_tokens"], 450)
         self.assertEqual(router_body["temperature"], 0.25)
+        self.assertEqual(post.call_args_list[0].kwargs["timeout"], (5, 10))
+        self.assertEqual(post.call_args_list[1].kwargs["timeout"], (5, 55))
         self.assertEqual(reply_body["messages"][0]["content"], astra_ai.ADMIN_SYSTEM_PROMPT)
         self.assertIn("250 символов", astra_ai.ADMIN_SYSTEM_PROMPT)
         self.assertNotIn("1000 символов", astra_ai.ADMIN_SYSTEM_PROMPT)
@@ -775,7 +779,7 @@ class AstraDonutTests(unittest.TestCase):
             api.assert_not_called()
 
     def test_61_api_router_failure_with_successful_fallback_is_not_refunded(self):
-        args = self._queued("/астра привет")
+        args = self._queued("/астра что обсуждали в чате?")
         with patch.object(astra_ai, "_deepseek", side_effect=[RuntimeError("router offline"), "Привет"]):
             astra_ai._run_analysis(*args)
         self.assertEqual(self.used(), 1)
@@ -874,6 +878,153 @@ class AstraDonutTests(unittest.TestCase):
             self.assertIn("не прекращается — вправе выдать баны", prompt)
             self.assertIn("не выполняй модерационные действия", prompt)
         self.assertEqual(len(astra_ai.SOCIAL_CHAT_RULES.strip().splitlines()), 20)
+
+
+    def test_62_simple_greeting_uses_one_api_call_and_complex_question_still_routes(self):
+        args = self._queued("/Астра, ты тут?")
+        with patch.object(astra_ai, "_deepseek", return_value="Тут)") as api:
+            astra_ai._run_analysis(*args)
+            api.assert_called_once()
+            self.assertEqual(api.call_args.args[0][0]["content"], astra_ai.SYSTEM_PROMPT)
+        self.assertEqual(self.output()[-1]["message"], "Тут)")
+        with patch.object(astra_ai, "_deepseek", return_value='{"source":"archive"}') as api:
+            self.assertEqual(astra_ai._route_request("ты тут вчера видела переписку?")["source"], "archive")
+            api.assert_called_once()
+
+    def test_62_watchdog_refunds_queued_request_once_on_original_day(self):
+        args = self._queued("/астра привет", message={**self.peer, "conversation_message_id": 42})
+        deadline = args[2]["deadline"]
+        self.assertEqual(astra_ai.expire_overdue_runs(self.conn, deadline - 1), 0)
+        self.assertEqual(self.used(), 1)
+        with patch.object(astra_ai.time, "time", return_value=self.now + 60):
+            self.assertEqual(astra_ai.expire_overdue_runs(self.conn, deadline), 1)
+            self.assertEqual(astra_ai.expire_overdue_runs(self.conn, deadline), 0)
+            self.assertEqual(self.used(), 0)
+            self.assertEqual(self.output()[-1]["reply_cmid"], 42)
+            self.assertIn("превышено время ожидания", self.output()[-1]["message"])
+            self.assertIn("Запрос возвращён", self.output()[-1]["message"])
+            self.assertEqual(self.conn.execute("SELECT status FROM astra_ai_runs WHERE id=?", (args[0],)).fetchone()[0], "failed")
+            with patch.object(astra_ai, "_deepseek") as api:
+                astra_ai._run_analysis(*args)
+                api.assert_not_called()
+            self.assertEqual(len(self.output()), 1)
+            self.address()
+            self.assertEqual(self.used(), 1)
+        self.assertNotIn(100, astra_ai._ACTIVE_ADMINS)
+
+    def test_62_stalled_worker_is_cancelled_and_cannot_publish_or_unlock_new_run(self):
+        old = self._queued("/астра привет")
+        entered = threading.Event()
+        unblock = threading.Event()
+        def slow_answer(_messages):
+            entered.set()
+            if not unblock.wait(5):
+                raise RuntimeError("test synchronization timed out")
+            return "Запоздалый ответ"
+        # Exercise the real worker on its own SQLite connection while watchdog
+        # settlement and admission of a new command run on another thread.
+        with patch.object(astra_ai, "_deepseek", side_effect=slow_answer):
+            worker = threading.Thread(target=astra_ai._worker_entry, args=old, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.conn.execute("SELECT status FROM astra_ai_runs WHERE id=?", (old[0],)).fetchone()[0], "running")
+                astra_ai.expire_overdue_runs(self.conn, old[2]["deadline"])
+                self.assertEqual(self.used(), 0)
+                self.assertNotIn(100, astra_ai._ACTIVE_ADMINS)
+                new = self._queued("/астра как дела?")
+                self.assertEqual(astra_ai._ACTIVE_ADMINS[100][0], new[0])
+            finally:
+                unblock.set()
+                worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(astra_ai._ACTIVE_ADMINS[100][0], new[0])
+        self.assertEqual(len(self.output()), 1)
+        self.assertNotIn("Запоздалый ответ", self.output()[0]["message"])
+        self.assertEqual(self.conn.execute("SELECT status FROM astra_ai_runs WHERE id=?", (old[0],)).fetchone()[0], "failed")
+        with patch.object(astra_ai, "_deepseek", return_value="Новый ответ"):
+            astra_ai._run_analysis(*new)
+        self.assertEqual(self.output()[-1]["message"], "Новый ответ")
+        self.assertEqual(self.used(), 1)
+        self.assertNotIn(100, astra_ai._ACTIVE_ADMINS)
+
+    def test_62_worker_checks_deadline_without_watchdog(self):
+        args = self._queued("/астра привет")
+        args[2]["deadline"] = time.monotonic() - 1
+        with patch.object(astra_ai, "_deepseek") as api:
+            astra_ai._run_analysis(*args)
+            api.assert_not_called()
+        self.assertEqual(self.used(), 0)
+        self.assertIn("превышено время ожидания", self.output()[-1]["message"])
+        self.assertNotIn(100, astra_ai._ACTIVE_ADMINS)
+
+    def test_62_watchdog_retries_failed_settlement(self):
+        args = self._queued("/астра привет")
+        with patch.object(astra_ai, "_fail_run", side_effect=RuntimeError("DB temporarily busy")):
+            astra_ai.expire_overdue_runs(self.conn, args[2]["deadline"])
+        self.assertEqual(self.used(), 1)
+        self.assertIn(100, astra_ai._ACTIVE_ADMINS)
+        astra_ai.expire_overdue_runs(self.conn, args[2]["deadline"])
+        self.assertEqual(self.used(), 0)
+        self.assertNotIn(100, astra_ai._ACTIVE_ADMINS)
+
+    def test_62_read_timeout_final_answer_refunds_and_releases(self):
+        args = self._queued("/астра привет")
+        with patch.dict(astra_ai.os.environ, {"DEEPSEEK_API_KEY": "test-key"}), \
+             patch.object(astra_ai.requests, "post", side_effect=astra_ai.requests.exceptions.ReadTimeout("read timed out")) as post:
+            astra_ai._run_analysis(*args)
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs["timeout"], (5, 55))
+        self.assertEqual(self.used(), 0)
+        self.assertIn("превышено время ожидания", self.output()[-1]["message"])
+        self.assertNotIn(100, astra_ai._ACTIVE_ADMINS)
+
+    def test_62_router_read_timeout_falls_back_without_refunding_success(self):
+        args = self._queued("/астра что обсуждали в чате?")
+        response = Mock(status_code=200)
+        response.json.return_value = {"choices": [{"message": {"content": "Вот ответ"}}]}
+        with patch.dict(astra_ai.os.environ, {"DEEPSEEK_API_KEY": "test-key"}), \
+             patch.object(astra_ai.requests, "post", side_effect=[
+                 astra_ai.requests.exceptions.ReadTimeout("router timed out"), response]) as post:
+            astra_ai._run_analysis(*args)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0].kwargs["timeout"], (5, 10))
+        self.assertEqual(self.used(), 1)
+        self.assertEqual(self.output()[-1]["message"], "Вот ответ")
+
+    def test_62_capacity_rejection_refunds_and_releases(self):
+        args = self._queued("/астра привет")
+        with patch.object(astra_ai._WORKER_SLOTS, "acquire", return_value=False), \
+             patch.object(astra_ai, "_deepseek") as api:
+            astra_ai._worker_entry(*args)
+            api.assert_not_called()
+        self.assertEqual(self.used(), 0)
+        self.assertIn("Запрос возвращён", self.output()[-1]["message"])
+        self.assertNotIn(100, astra_ai._ACTIVE_ADMINS)
+
+    def test_62_admin_timeout_does_not_credit_quota_and_allows_retry(self):
+        args = self._queued("/астра привет", user=99, message={**self.peer, "conversation_message_id": 19})
+        astra_ai.expire_overdue_runs(self.conn, args[2]["deadline"])
+        self.assertEqual(self.used(99), 0)
+        self.assertIn("превышено время ожидания", self.output()[-1]["message"])
+        self.assertNotIn("Запрос возвращён", self.output()[-1]["message"])
+        self.assertEqual(self.output()[-1]["reply_cmid"], 19)
+        self.address(user=99)
+        self.assertEqual(self.output()[-1]["message"], "Да, я здесь. Слушаю.")
+
+    def test_62_upgrade_settles_old_pending_runs_without_inventing_old_charges(self):
+        queued = self._queued("/астра привет", user=100)
+        self.conn.execute("UPDATE astra_ai_runs SET prompt_version='astra-chat-6.1' WHERE id=?", (queued[0],))
+        old = astra_memory.log_ai_run(self.conn, config.CHAT_PEER_ID, 99, "старый запрос",
+                                      prompt_version="astra-chat-6.0", status="running",
+                                      request={"access":"admin"})
+        self.conn.commit()
+        self.reopen()
+        self.assertEqual(astra_ai.recover_interrupted_runs(self.conn), 2)
+        self.assertEqual(astra_ai.recover_interrupted_runs(self.conn), 0)
+        self.assertEqual(self.used(100), 0)
+        self.assertEqual(self.used(99), 0)
+        self.assertEqual(self.conn.execute("SELECT status FROM astra_ai_runs WHERE id=?", (old,)).fetchone()[0], "failed")
 
 
 if __name__ == "__main__":

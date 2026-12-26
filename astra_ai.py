@@ -18,7 +18,7 @@ import config
 import database as db
 
 log = logging.getLogger(__name__)
-PROMPT_VERSION = "astra-chat-6.1"
+PROMPT_VERSION = "astra-chat-6.2"
 API_URL = "https://api.deepseek.com/chat/completions"
 MODEL = os.getenv("ASTRA_DEEPSEEK_MODEL", "deepseek-flash").strip() or "deepseek-flash"
 MAX_CONTEXT_MESSAGES = 450
@@ -33,7 +33,40 @@ HISTORY_TTL_SECONDS = 30 * 60
 _ADMIN_HISTORY: dict[int, list[dict[str, str]]] = {}
 _HISTORY_LOCK = threading.Lock()
 _ACTIVE_LOCK = threading.Lock()
-_ACTIVE_ADMINS: set[int] = set()
+# None is a short reservation while the run is being committed. After that,
+# ownership is the run id + a monotonic deadline, not just the user id.
+_ACTIVE_ADMINS: dict[int, tuple[int, float] | None] = {}
+REQUEST_DEADLINE_SECONDS = 75
+ROUTER_READ_TIMEOUT_SECONDS = 10
+ANSWER_READ_TIMEOUT_SECONDS = 55
+API_CONNECT_TIMEOUT_SECONDS = 5
+WATCHDOG_INTERVAL_SECONDS = 2
+_MAX_WORKERS = 16
+_WORKER_SLOTS = threading.BoundedSemaphore(_MAX_WORKERS)
+
+
+class AstraDeadlineExceeded(TimeoutError):
+    pass
+
+
+def _release_active(user_id, run_id):
+    """An expired worker must not clear a newer request's reservation."""
+    with _ACTIVE_LOCK:
+        current = _ACTIVE_ADMINS.get(user_id)
+        if user_id in _ACTIVE_ADMINS and (
+            (current is None and run_id is None) or
+            (current is not None and current[0] == run_id)
+        ):
+            del _ACTIVE_ADMINS[user_id]
+
+
+def _check_deadline():
+    deadline = getattr(_API_USAGE, "deadline", None)
+    remaining = REQUEST_DEADLINE_SECONDS if deadline is None else deadline - time.monotonic()
+    if remaining <= 0:
+        raise AstraDeadlineExceeded("ASTRA request deadline exceeded")
+    return remaining
+
 
 ASTRA_IDENTITY_PROMPT = """Ты — ASTRA, цифровая участница русскоязычного чата. Говоришь о себе в женском роде.
 Характер: умная, самостоятельная, циничная, наблюдательная, с сухим юмором.
@@ -216,6 +249,15 @@ def _parse_command(text: str) -> dict[str, Any] | None:
 
 def _route_request(query: str, history: list[dict[str, str]] | None = None, directory=None) -> dict[str, Any]:
     """Ask the model whether community archive data is required for this request."""
+    # Skip the separate API call only for unambiguous social pleasantries.
+    simple = re.sub(r"[^\w\s]", " ", str(query).casefold().replace("ё", "е"))
+    simple = " ".join(simple.split())
+    if simple in {"привет", "привет астра", "здравствуй", "здравствуйте", "салют",
+                  "хай", "доброе утро", "добрый день", "добрый вечер", "спокойной ночи",
+                  "как дела", "как ты", "ты тут", "ты здесь", "ты онлайн", "спасибо"}:
+        return {"source": "general", "period": 7 * 86400, "period_label": "7 дней",
+                "search_query": "", "author_id": None, "target_name": "",
+                "reason": "короткая разговорная реплика"}
     prompt = (
         "Определи, нужны ли для ответа архивные сообщения конкретного VK-сообщества. "
         "Верни только JSON без markdown: "
@@ -276,7 +318,10 @@ def _route_request(query: str, history: list[dict[str, str]] | None = None, dire
             "target_name": str(data.get("target_name") or "")[:80],
             "reason": str(data.get("reason") or "")[:200],
         }
-    except Exception:
+    except AstraDeadlineExceeded:
+        raise
+    except Exception as exc:
+        log.warning("ASTRA router fallback: %s", type(exc).__name__)
         # Conservative fallback: only obvious community-history requests touch the archive.
         lowered = query.casefold()
         archive_terms = ("в чате", "участник", "переписк", "обсуждал", "обсуждени",
@@ -381,19 +426,35 @@ def _deepseek(messages: list[dict[str, str]]) -> str:
     system_prompt = messages[0].get("content")
     admin_reply = system_prompt == ADMIN_SYSTEM_PROMPT
     conversational = admin_reply or system_prompt == SYSTEM_PROMPT
-    response = requests.post(
-        API_URL,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={
-            "model": MODEL,
-            "messages": messages,
-            "temperature": 0.75 if conversational else 0.25,
-            "max_tokens": 1800 if admin_reply else (1200 if conversational else 3500),
-            "stream": False,
-            "thinking": {"type": "disabled"},
-        },
-        timeout=(10, 100),
-    )
+    stage = "answer" if conversational else "route"
+    remaining = _check_deadline()
+    read_timeout = ANSWER_READ_TIMEOUT_SECONDS if conversational else ROUTER_READ_TIMEOUT_SECONDS
+    connect_timeout = max(0.05, min(API_CONNECT_TIMEOUT_SECONDS, remaining))
+    read_timeout = max(0.05, min(read_timeout, remaining))
+    started = time.monotonic()
+    outcome = "ok"
+    try:
+        response = requests.post(
+            API_URL,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={
+                "model": MODEL,
+                "messages": messages,
+                "temperature": 0.75 if conversational else 0.25,
+                "max_tokens": 1800 if admin_reply else (1200 if conversational else 450),
+                "stream": False,
+                "thinking": {"type": "disabled"},
+            },
+            timeout=(connect_timeout, read_timeout),
+        )
+        _check_deadline()
+        outcome = f"HTTP {response.status_code}"
+    except Exception as exc:
+        outcome = type(exc).__name__
+        raise
+    finally:
+        log.info("ASTRA API run=%s stage=%s elapsed=%.2fs result=%s",
+                 getattr(_API_USAGE, "run_id", None), stage, time.monotonic() - started, outcome)
     if response.status_code >= 400:
         try:
             detail = response.json().get("error", {}).get("message", response.text)
@@ -664,9 +725,14 @@ def _fail_run(conn, run_id, requested_by, access, error, *, refund, anchor=None,
         refunded = refund and astra_memory.refund_request_charge(conn, run_id)
         _update_run(conn, run_id, "failed", error=str(error))
         if notify and _has_access(conn, requested_by, access):
-            notice = "Сейчас не могу ответить. Попробуй чуть позже."
-            if refunded:
-                notice = "Технический сбой. Запрос возвращён в твой лимит."
+            if isinstance(error, (AstraDeadlineExceeded, requests.exceptions.Timeout)):
+                notice = "Не успела ответить: превышено время ожидания. Попробуй ещё раз."
+                if refunded:
+                    notice = "Не успела ответить: превышено время ожидания. Запрос возвращён в твой лимит."
+            else:
+                notice = "Сейчас не могу ответить. Попробуй чуть позже."
+                if refunded:
+                    notice = "Технический сбой. Запрос возвращён в твой лимит."
             _enqueue_public(conn, requested_by, notice, anchor=anchor)
         return bool(refunded)
 
@@ -701,7 +767,7 @@ def recover_interrupted_runs(conn):
         rows = conn.execute("""
             SELECT id,requested_by,request_json FROM astra_ai_runs
             WHERE peer_id=? AND status IN ('queued','running')
-              AND (prompt_version=? OR EXISTS (
+              AND (prompt_version IN ('astra-chat-6.0','astra-chat-6.1',?) OR EXISTS (
                   SELECT 1 FROM astra_request_charges c WHERE c.run_id=astra_ai_runs.id
               ))
         """, (int(config.CHAT_PEER_ID), PROMPT_VERSION)).fetchall()
@@ -723,11 +789,81 @@ def recover_interrupted_runs(conn):
     return len(rows)
 
 
+def expire_overdue_runs(conn, now=None):
+    """Fail expired requests independently of potentially stalled network workers."""
+    now = time.monotonic() if now is None else now
+    with _ACTIVE_LOCK:
+        expired = [(uid, entry[0]) for uid, entry in _ACTIVE_ADMINS.items()
+                   if entry is not None and entry[1] <= now]
+    for uid, run_id in expired:
+        try:
+            with db.atomic(conn):
+                row = conn.execute(
+                    "SELECT status,request_json FROM astra_ai_runs WHERE id=? AND requested_by=?",
+                    (run_id, uid)).fetchone()
+                if row and row["status"] in {"queued", "running"}:
+                    request = json.loads(row["request_json"])
+                    _fail_run(conn, run_id, uid, request.get("access", "admin"),
+                              AstraDeadlineExceeded("ASTRA request deadline exceeded"),
+                              refund=True, anchor=request.get("message_anchor"))
+                    log.warning("ASTRA deadline expired: run=%s", run_id)
+            # Release only after the DB transaction committed. If it failed,
+            # leave this reservation for a subsequent watchdog retry.
+            _release_active(uid, run_id)
+        except Exception:
+            log.exception("ASTRA watchdog could not expire run=%s; will retry", run_id)
+    return len(expired)
+
+
+def run_timeout_watchdog():
+    """One daemon independent of the VK/API processing threads."""
+    while True:
+        time.sleep(WATCHDOG_INTERVAL_SECONDS)
+        try:
+            with _ACTIVE_LOCK:
+                due = any(entry is not None and entry[1] <= time.monotonic()
+                          for entry in _ACTIVE_ADMINS.values())
+            if due:
+                conn = db.connect()
+                try:
+                    expire_overdue_runs(conn)
+                finally:
+                    conn.close()
+        except Exception:
+            log.exception("ASTRA timeout watchdog failed; will retry")
+
+
+def _worker_entry(run_id, requested_by, command):
+    # Bound the number of real workers, including slow sockets whose logical
+    # requests were already cancelled. Never kill a Python thread unsafely.
+    if not _WORKER_SLOTS.acquire(blocking=False):
+        conn = None
+        try:
+            conn = db.connect()
+            _fail_run(conn, run_id, requested_by, command["access"],
+                      RuntimeError("ASTRA worker capacity reached"), refund=True,
+                      anchor=command.get("message_anchor"))
+            _release_active(requested_by, run_id)
+        except Exception:
+            log.exception("ASTRA could not settle capacity failure: run=%s", run_id)
+        finally:
+            if conn is not None:
+                conn.close()
+        return
+    try:
+        _run_analysis(run_id, requested_by, command)
+    finally:
+        _WORKER_SLOTS.release()
+
+
 def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> None:
     conn = None
     access = command.get("access", "admin")
     anchor = command.get("message_anchor", {})
     _API_USAGE.calls = []
+    _API_USAGE.run_id = run_id
+    _API_USAGE.deadline = command.get("deadline", time.monotonic() + REQUEST_DEADLINE_SECONDS)
+    started_at = time.monotonic()
     release_active = True
     try:
         conn = db.connect()
@@ -748,6 +884,7 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
             history = (_get_donut_history(conn, requested_by, run_id) if access == "donut"
                        else _get_admin_history(requested_by))
 
+        _check_deadline()
         peer_id = int(config.CHAT_PEER_ID)
         query = str(command.get("query") or "").strip()
         remembered = astra_personal_memory.recall(conn, requested_by, query, run_id)
@@ -772,10 +909,16 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
         forced_author = None
         if not direct_kind:
             direct_kind, forced_author = _direct_subject_count(query, directory, requested_by)
+        _check_deadline()
+        log.info("ASTRA run=%s stage=recent_context elapsed=%.2fs", run_id, time.monotonic() - started_at)
+        route_started = time.monotonic()
         if direct_kind:
             route = {"source": "archive", "period": 7 * 86400, "search_query": "", "target_name": ""}
         else:
             route = _route_request(query, history, directory)
+        _check_deadline()
+        log.info("ASTRA run=%s stage=route elapsed=%.2fs", run_id, time.monotonic() - route_started)
+        context_started = time.monotonic()
         author_id, ambiguous = _resolve_subject(query, route, directory)
         if forced_author is not None:
             author_id, ambiguous = forced_author, False
@@ -837,6 +980,9 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
         reply_text = (f"{_display_author(reply_row)}: {reply_row['text']}"
                       if reply_row.get("author_id") else reply_row["text"])
         speaker = _speaker_context(conn, requested_by, access, command.get("name_lookup"))
+        _check_deadline()
+        log.info("ASTRA run=%s stage=answer_context elapsed=%.2fs",
+                 run_id, time.monotonic() - context_started)
         if ambiguous:
             answer = "В справочнике несколько участников с таким именем. Уточни, о ком речь, через упоминание VK."
         elif direct_kind:
@@ -874,6 +1020,12 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
             answer = _deepseek(messages)
 
         with db.atomic(conn):
+            # Watchdog cancellation and publication are mutually exclusive.
+            # A late HTTP response must never resurrect a failed run.
+            state = conn.execute("SELECT status FROM astra_ai_runs WHERE id=?", (run_id,)).fetchone()
+            if not state or state["status"] != "running":
+                return
+            _check_deadline()
             if _has_access(conn, requested_by, access):
                 selected = {row["id"]: row for row in ([] if direct_kind or ambiguous else recent + archive_rows)}
                 stamps = [int(row["created_at"]) for row in selected.values()]
@@ -909,14 +1061,21 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
             try:
                 _fail_run(conn, run_id, requested_by, access, exc, refund=True, anchor=anchor)
             except Exception:
+                release_active = False  # watchdog retries settlement
                 log.exception("ASTRA AI could not save failure state")
+        else:
+            release_active = False
     finally:
+        log.info("ASTRA run=%s finished elapsed=%.2fs", run_id, time.monotonic() - started_at)
         del _API_USAGE.calls
-        if conn is not None:
-            conn.close()
-        if release_active:
-            with _ACTIVE_LOCK:
-                _ACTIVE_ADMINS.discard(int(requested_by))
+        del _API_USAGE.deadline
+        del _API_USAGE.run_id
+        try:
+            if conn is not None:
+                conn.close()
+        finally:
+            if release_active:
+                _release_active(int(requested_by), run_id)
 
 
 def _quota_day_key() -> str:
@@ -1006,12 +1165,15 @@ def handle_command(conn, from_id: int, text: str, command_message=None, name_loo
     with _ACTIVE_LOCK:
         busy = from_id in _ACTIVE_ADMINS
         if not busy:
-            _ACTIVE_ADMINS.add(from_id)
+            _ACTIVE_ADMINS[from_id] = None
     if busy:
         _enqueue_public(conn, from_id, "Я ещё работаю над твоим предыдущим запросом. Дождись ответа.", anchor=anchor)
         return True
 
     started = False
+    run_id = None
+    release_id = None
+    deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
     try:
         query = command["query"]
         command["access"] = access
@@ -1049,17 +1211,25 @@ def handle_command(conn, from_id: int, text: str, command_message=None, name_loo
             if not query:
                 _enqueue_public(conn, from_id, answer, anchor=anchor, run_id=run_id)
                 return True
+        command["deadline"] = deadline
+        with _ACTIVE_LOCK:
+            _ACTIVE_ADMINS[from_id] = (run_id, deadline)
+        release_id = run_id
         try:
             thread = threading.Thread(
-                target=_run_analysis, args=(run_id, from_id, command),
+                target=_worker_entry, args=(run_id, from_id, command),
                 name=f"astra-ai-{run_id}", daemon=True,
             )
             thread.start()
             started = True
         except Exception as exc:
-            _fail_run(conn, run_id, from_id, access, exc, refund=True, anchor=anchor)
+            try:
+                _fail_run(conn, run_id, from_id, access, exc, refund=True, anchor=anchor)
+            except Exception:
+                # Keep the reservation so the watchdog can settle the charge.
+                started = True
+                log.exception("ASTRA could not save launch failure: run=%s", run_id)
     finally:
         if not started:
-            with _ACTIVE_LOCK:
-                _ACTIVE_ADMINS.discard(from_id)
+            _release_active(from_id, release_id)
     return True

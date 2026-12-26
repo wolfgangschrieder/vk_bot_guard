@@ -3856,6 +3856,8 @@ def run_forever() -> None:
     threading.Thread(target=delivery_watchdog, args=(vk, conn), name="delivery-watchdog", daemon=True).start()
     threading.Thread(target=astra_personal_memory.run_forever,
                      name="astra-memory-engine", daemon=True).start()
+    threading.Thread(target=astra_ai.run_timeout_watchdog,
+                     name="astra-timeout-watchdog", daemon=True).start()
 
 
     longpoll = None
