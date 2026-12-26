@@ -558,17 +558,28 @@ def save_transcript(conn, peer_id: int, identity: str, attachment_index: int,
 
 
 def _attach_transcripts(conn, rows: Iterable[Any]) -> list[dict]:
-    enriched = []
-    for row in rows:
-        item = dict(row)
+    """Enrich an entire bounded batch, instead of one SQL query per record."""
+    enriched = [dict(row) for row in rows]
+    missing = {}
+    for item in enriched:
         if "transcripts" not in item:
-            transcript_row = conn.execute("""
-                SELECT GROUP_CONCAT(transcript, char(10)) AS value
+            missing.setdefault(int(item["peer_id"]), set()).add(item["identity"])
+    transcripts = {}
+    for peer, identities in missing.items():
+        identities = sorted(identities)
+        for offset in range(0, len(identities), 400):
+            batch = identities[offset:offset+400]
+            marks = ",".join("?" for _ in batch)
+            for row in conn.execute(f"""
+                SELECT message_identity, GROUP_CONCAT(transcript, char(10)) AS value
                 FROM astra_transcripts
-                WHERE peer_id=? AND message_identity=? AND status='done'
-            """, (item["peer_id"], item["identity"])).fetchone()
-            item["transcripts"] = (transcript_row["value"] or "") if transcript_row else ""
-        enriched.append(item)
+                WHERE peer_id=? AND message_identity IN ({marks}) AND status='done'
+                GROUP BY message_identity
+            """, (peer, *batch)):
+                transcripts[(peer, row["message_identity"])] = row["value"] or ""
+    for item in enriched:
+        if "transcripts" not in item:
+            item["transcripts"] = transcripts.get((int(item["peer_id"]), item["identity"]), "")
     return enriched
 
 
@@ -675,23 +686,20 @@ def get_recent_context(conn, peer_id: int, limit: int = 100,
     if author_id is not None:
         clauses.append("m.author_id=?")
         params.append(int(author_id))
+    # Apply LIMIT before the joins. The old GROUP BY sorted the entire
+    # matching interval (including transcript joins) to obtain a tiny tail.
     rows = conn.execute(f"""
-        SELECT m.*, u.display_name,
-               GROUP_CONCAT(t.transcript, char(10)) AS transcripts
-        FROM astra_messages m
-        LEFT JOIN astra_users u ON u.peer_id=m.peer_id AND u.user_id=m.author_id
-        LEFT JOIN astra_transcripts t
-          ON t.peer_id=m.peer_id AND t.message_identity=m.identity AND t.status='done'
-        WHERE {" AND ".join(clauses)}
-        GROUP BY m.id
-        ORDER BY m.created_at DESC, m.id DESC LIMIT ?
+        WITH recent AS (
+            SELECT m.* FROM astra_messages m
+            WHERE {" AND ".join(clauses)}
+            ORDER BY m.created_at DESC, m.id DESC LIMIT ?
+        )
+        SELECT recent.*, u.display_name
+        FROM recent LEFT JOIN astra_users u
+          ON u.peer_id=recent.peer_id AND u.user_id=recent.author_id
+        ORDER BY recent.created_at, recent.id
     """, (*params, limit)).fetchall()
-    result = []
-    for row in reversed(rows):
-        item = dict(row)
-        item["transcripts"] = item.get("transcripts") or ""
-        result.append(item)
-    return result
+    return _attach_transcripts(conn, rows)
 
 
 def communication_examples(conn, peer_id: int, author_id: int,
@@ -762,12 +770,14 @@ def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
     if query and query.strip():
         import astra_cortex
         rows = search_messages(conn, peer_id, query, limit, start_at, end_at, author_id)
-        if not rows:
-            found = {}
+        if len(rows) < min(limit, 6):
+            found = {int(row["id"]): row for row in rows}
+            exact_order = {row["id"]: index for index, row in enumerate(rows)}
             for variant in astra_cortex.search_variants(query)[1:]:
                 for row in search_messages(conn, peer_id, variant, min(limit, 20), start_at, end_at, author_id):
-                    found[int(row["id"])] = row
+                    found.setdefault(int(row["id"]), row)
             rows = sorted(found.values(), key=lambda row: (
+                row["id"] in exact_order, -exact_order.get(row["id"], 999),
                 astra_cortex.match_score(query, str(row.get("text") or "") + " " +
                                         str(row.get("transcripts") or "")),
                 row["created_at"], row["id"]), reverse=True)[:limit]
@@ -775,27 +785,34 @@ def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
         ids = [row["id"] for row in rows]
         if not ids:
             return []
-        placeholders = ",".join("?" for _ in ids)
-        # Match each hit's own ±5 minute window, not the intersection of all windows.
-        filters = []
-        params = [int(peer_id), *ids]
-        if start_at is not None:
-            filters.append("m.created_at >= ?")
-            params.append(int(start_at))
-        if end_at is not None:
-            filters.append("m.created_at < ?")
-            params.append(int(end_at))
-        period_filter = (" AND " + " AND ".join(filters)) if filters else ""
-        neighbors = conn.execute(f"""
-            SELECT m.*, MIN(ABS(m.created_at-x.created_at)) AS evidence_distance
-            FROM astra_messages m JOIN astra_messages x
-              ON m.peer_id=x.peer_id AND m.created_at BETWEEN x.created_at-300 AND x.created_at+300
-            WHERE m.peer_id=? AND x.id IN ({placeholders}){period_filter}
-            GROUP BY m.id
-            ORDER BY evidence_distance ASC,m.created_at DESC,m.id DESC LIMIT ?
-        """, (*params, min(200, limit * 2))).fetchall()
-        # Merge selected matches and their nearby records, preserving chronological order.
-        selected = astra_cortex.select_evidence(rows, [dict(row) for row in neighbors], min(200, limit * 2))
+        # Bounded index range seeks on both sides of each hit. Do not join
+        # every message in a dense chat to every hit (quadratic fan-out).
+        # Each hit retains nearby context even when far from other hits.
+        neighbor_limit = max(3, min(12, (limit * 2) // max(1, len(ids))))
+        neighbors = {}
+        hit_ids = set(ids)
+        for hit in rows:
+            stamp, mid = int(hit["created_at"]), int(hit["id"])
+            lower = max(stamp - 300, start_at if start_at is not None else stamp - 300)
+            upper = min(stamp + 301, end_at if end_at is not None else stamp + 301)
+            for operator, direction in (("<", "DESC"), (">", "ASC")):
+                # The row-value comparison preserves adjacency even when
+                # many VK messages have exactly the same timestamp.
+                candidates = conn.execute(f"""
+                    SELECT m.* FROM astra_messages m INDEXED BY idx_astra_messages_peer_time
+                    WHERE m.peer_id=? AND m.created_at>=? AND m.created_at<?
+                      AND (m.created_at,m.id) {operator} (?,?)
+                    ORDER BY m.created_at {direction},m.id {direction} LIMIT ?
+                """, (int(peer_id), lower, upper, stamp, mid, neighbor_limit)).fetchall()
+                for candidate in candidates:
+                    cid = int(candidate["id"])
+                    if cid in hit_ids:
+                        continue
+                    distance = abs(int(candidate["created_at"]) - stamp)
+                    previous = neighbors.get(cid)
+                    if previous is None or distance < previous["evidence_distance"]:
+                        neighbors[cid] = dict(candidate, evidence_distance=distance)
+        selected = astra_cortex.select_evidence(rows, list(neighbors.values()), min(200, limit * 2))
         result = _attach_transcripts(conn, selected)
         hit_ranks = {mid: index for index, mid in enumerate(ids)}
         for row in result:
@@ -803,6 +820,21 @@ def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
             row["evidence_rank"] = hit_ranks.get(int(row["id"]), 999)
         return result
     return get_recent_context(conn, peer_id, limit, start_at, end_at, author_id)
+
+
+def source_messages(conn, peer_id, ids, start_at=None, end_at=None):
+    """Fetch only specific source IDs in the requested chat and period."""
+    identifiers = list(dict.fromkeys(i for i in ids if type(i) is int and i > 0))[:24]
+    if not identifiers:
+        return []
+    marks = ",".join("?" for _ in identifiers)
+    rows = conn.execute(f"""
+        SELECT * FROM astra_messages
+        WHERE peer_id=? AND id IN ({marks}) AND created_at>=? AND created_at<?
+        ORDER BY created_at,id
+    """, (int(peer_id), *identifiers, int(start_at or 0),
+          int(end_at) if end_at is not None else int(time.time())+1)).fetchall()
+    return _attach_transcripts(conn, rows)
 
 
 def add_memory_note(conn, peer_id: int, topic: str, note: str,
@@ -904,23 +936,55 @@ def user_aliases(conn, peer_id: int, user_ids: Iterable[int]) -> dict[int, list[
     return result
 
 
-def match_user_names(conn, peer_id: int, query: str) -> list[dict]:
-    """Return only actual matched directory entries; preserve ambiguity."""
+def _name_word_forms(word):
+    # Conservative Russian case endings, only for directory words with a
+    # sufficiently long stem. This is not a fuzzy match or an inferred identity.
+    if not re.fullmatch(r"[а-я]{4,}", word):
+        return {word}
+    forms = {word}
+    if word.endswith(("а", "я")) and len(word) >= 4:
+        stem = word[:-1]
+        forms.update(stem + ending for ending in ("а", "я", "у", "ю", "е", "ы", "и", "ой", "ей"))
+    elif word.endswith("й") and len(word) >= 5:
+        stem = word[:-1]
+        forms.update(stem + ending for ending in ("я", "ю", "ем", "е"))
+    elif re.search(r"[бвгджзклмнпрстфхцчшщ]$", word):
+        forms.update(word + ending for ending in ("а", "у", "ом", "е"))
+    return forms
+
+
+def match_user_names(conn, peer_id: int, query: str, *, inflected=False) -> list[dict]:
+    """Return directory matches only. Prefer exact names, preserve ambiguity.
+    Optional declension matching is reserved for participant-oriented requests.
+    """
     q = normalized_words(query)
     if not q:
         return []
     entries: dict[str, dict[int, str]] = {}
+    derived: dict[str, dict[int, str]] = {}
     users = conn.execute("SELECT user_id,display_name FROM astra_users WHERE peer_id=?", (peer_id,)).fetchall()
     aliases = user_aliases(conn, peer_id, (row["user_id"] for row in users))
+    tokens = q.split()
     for row in users:
         name = str(row["display_name"] or "")
         forms = aliases.get(row["user_id"], []) + ([name, name.split()[0]] if name.strip() else [])
         for form in forms:
             key = normalized_words(form)
-            if len(key) >= 2 and f" {key} " in f" {q} ":
-                entries.setdefault(key, {})[int(row["user_id"])] = name or form
-    # A full name wins over an overlapping first-name fragment, but not over a
-    # separately occurring mention of the same first name.
+            if len(key) < 2:
+                continue
+            uid = int(row["user_id"])
+            if f" {key} " in f" {q} ":
+                entries.setdefault(key, {})[uid] = name or form
+            elif inflected:
+                words = key.split()
+                for index in range(len(tokens) - len(words) + 1):
+                    span = tokens[index:index+len(words)]
+                    if all(token in _name_word_forms(word) for word, token in zip(words, span)):
+                        derived.setdefault(" ".join(span), {})[uid] = name or form
+    # An exact spelling and an inflected spelling of another identity may
+    # coincide. Preserve ambiguity rather than silently choosing a person.
+    for key, candidates in derived.items():
+        entries.setdefault(key, {}).update(candidates)
     matches = []
     spans = []
     for key, candidates in sorted(entries.items(), key=lambda item: (-len(item[0]), item[0])):
@@ -937,8 +1001,11 @@ def match_user_names(conn, peer_id: int, query: str) -> list[dict]:
 def period_statistics(conn, peer_id: int, start_at: int, end_at: int,
                       author_id: int | None = None) -> dict:
     """Exact counts of stored incoming records, not moderation activity scores."""
-    args = (int(peer_id), int(start_at), int(end_at), author_id, author_id)
-    where = "peer_id=? AND created_at>=? AND created_at<? AND (? IS NULL OR author_id=?)"
+    args = (int(peer_id), int(start_at), int(end_at))
+    where = "peer_id=? AND created_at>=? AND created_at<?"
+    if author_id is not None:
+        where += " AND author_id=?"
+        args += (int(author_id),)
     row = conn.execute(f"""
         SELECT COUNT(*) AS messages, COUNT(DISTINCT author_id) AS participants,
                COUNT(CASE WHEN TRIM(text)<>'' THEN 1 END) AS text_messages,
@@ -993,23 +1060,28 @@ def recall_public_replies(conn, peer_id: int, query: str, now: int) -> str:
     recent = conn.execute(f"""SELECT {columns} {source}
         WHERE p.peer_id=? AND p.published_at>=?
         ORDER BY p.published_at DESC,p.outbox_id DESC LIMIT 8""", (peer_id, now - 3600)).fetchall()
+    import astra_cortex
     stop_words = {"астра", "что", "как", "это", "мне", "тебе", "твой", "тебя", "про", "свои",
                   "свое", "почему", "скажи", "помнишь", "расскажи", "было", "сегодня", "чат", "чате"}
     terms = list(dict.fromkeys(w for w in normalized_words(query).split()
                               if len(w) >= 3 and w not in stop_words))[:8]
     rows = {row["outbox_id"]: row for row in recent}
     if terms:
-        # Search the full stored public archive, not only the latest N replies.
-        criteria = " OR ".join("(' ' || p.search_text || ' ') LIKE ?" for _ in terms)
-        patterns = [f"% {term} %" for term in terms]
+        # Match exact terms and conservative Russian prefixes; rank by actual
+        # lexical overlap rather than only recency.
+        patterns = list(dict.fromkeys(
+            pattern for term in terms for pattern in (
+                f"% {term} %", f"% {astra_cortex.word_root(term)}%"
+                if len(astra_cortex.word_root(term)) >= 5 else f"% {term} %")))
+        criteria = " OR ".join("(' ' || p.search_text || ' ') LIKE ?" for _ in patterns)
         relevant = conn.execute(f"""SELECT {columns} {source}
             WHERE p.peer_id=? AND ({criteria})
-            ORDER BY p.published_at DESC,p.outbox_id DESC LIMIT 24""", (peer_id, *patterns)).fetchall()
+            ORDER BY p.published_at DESC,p.outbox_id DESC LIMIT 60""", (peer_id, *patterns)).fetchall()
         older = sorted(relevant, key=lambda r: (
-            len(set(terms) & set(normalized_words(r["command"] + " " + r["body"]).split())),
+            astra_cortex.match_score(query, r["command"] + " " + r["body"]),
             r["published_at"], r["outbox_id"]), reverse=True)
         for row in older:
-            if row["outbox_id"] not in rows:
+            if row["outbox_id"] not in rows and astra_cortex.match_score(query, row["command"] + " " + row["body"]):
                 rows[row["outbox_id"]] = row
                 if len(rows) >= len(recent) + 4:
                     break

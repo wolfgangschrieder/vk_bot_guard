@@ -1,0 +1,241 @@
+"""Regression cases derived from the December audit; synthetic data only."""
+import json
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+import astra_ai as ai
+import astra_cortex as cortex
+import astra_episodes as ep
+import astra_evaluation as evaluation
+import astra_intelligence as intel
+import astra_memory as mem
+import astra_news
+import astra_quotes as quotes
+import config
+import database as db
+
+
+class Astra90Tests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = str(Path(self.temp.name) / "test.db")
+        self.conn = db.connect(self.path)
+        self.addCleanup(lambda: self.conn.close())
+        self.peer = config.CHAT_PEER_ID
+        self.now = int(datetime(2026, 12, 26, 10, 30, tzinfo=config.CHAT_TZ).timestamp())
+
+    def archive(self, mid, text, author=11, name="Алексей Петров", at=None, peer=None, accepted=True):
+        peer = self.peer if peer is None else peer
+        message = {"id": mid + 1000, "conversation_message_id": mid, "from_id": author,
+                   "date": self.now - 100 if at is None else at, "text": text}
+        self.assertTrue(mem.archive(self.conn, message, peer))
+        mem.set_user_name(self.conn, peer, author, name)
+        if accepted:
+            astra_news.accept_message(self.conn, peer, message, self.now)
+        self.conn.commit()
+        return self.conn.execute("SELECT id FROM astra_messages WHERE peer_id=? AND vk_message_id=?",
+                                 (peer, mid + 1000)).fetchone()[0]
+
+    def run_worker(self, query, route=None, answer="Ответ по существу.", side_effect=None, ref=None):
+        with patch.object(config, "ADMIN_IDS", {99}), patch.object(ai.time, "time", return_value=self.now):
+            message = {"peer_id": self.peer, "id": 900, "conversation_message_id": 990}
+            if ref:
+                message["reply_message"] = ref
+            with patch.object(ai.threading, "Thread") as thread:
+                self.assertTrue(ai.handle_command(self.conn, 99, "/астра " + query, message))
+                args = thread.call_args.kwargs["args"]
+            with patch.object(db, "connect", side_effect=lambda: self.connect_worker()), \
+                    patch.object(ai, "_route_request", return_value=route or {
+                        "source": "general", "period": 604800, "search_query": "", "target_name": ""
+                    }) as router, patch.object(ai, "_deepseek", return_value=answer, side_effect=side_effect) as api:
+                ai._run_analysis(*args)
+        row = dict(self.conn.execute("SELECT * FROM astra_ai_runs ORDER BY id DESC LIMIT 1").fetchone())
+        return row, api, router
+
+    def connect_worker(self):
+        # The real connection is opened under the same schema and locking code.
+        return self._real_connect(self.path)
+
+    _real_connect = staticmethod(db.connect)
+
+    def test_calendar_clock_and_night(self):
+        route = {"period": 7*86400}
+        start, end = ai._actual_period("что было ночью?", route, self.now)
+        self.assertEqual(datetime.fromtimestamp(start, config.CHAT_TZ).strftime("%d %H:%M"), "25 22:00")
+        self.assertEqual(datetime.fromtimestamp(end, config.CHAT_TZ).strftime("%d %H:%M"), "26 06:00")
+        start, end = ai._actual_period("вчера и сегодня", route, self.now)
+        self.assertEqual(datetime.fromtimestamp(start, config.CHAT_TZ).strftime("%d %H:%M"), "25 00:00")
+        self.assertEqual(end, self.now + 1)
+        clock = json.loads(intel.clock_context(self.now, config.CHAT_TZ, start, end))
+        self.assertEqual(clock["weekday"], "суббота")
+        self.assertIn("2026-12-26T10:30:00", clock["now_local"])
+
+    def test_night_before_midnight_is_ongoing(self):
+        now = int(datetime(2026, 12, 26, 23, 10, tzinfo=config.CHAT_TZ).timestamp())
+        start, end = intel.night_bounds(now, config.CHAT_TZ)
+        self.assertEqual(datetime.fromtimestamp(start, config.CHAT_TZ).hour, 22)
+        self.assertEqual(end, now+1)
+
+    def test_inflected_alias_and_exact_collision_are_not_guesses(self):
+        self.archive(1, "Новый разговор", 11, "Иван Сергеев")
+        self.archive(2, "Другая реплика", 12, "Дмитрий Волков")
+        mem.set_user_alias(self.conn, self.peer, 11, "Блондин", 99)
+        self.conn.commit()
+        entries = mem.match_user_names(self.conn, self.peer, "что думаешь о Блондине", inflected=True)
+        self.assertEqual(entries[0]["users"][0]["id"], 11)
+        mem.set_user_alias(self.conn, self.peer, 12, "Блондине", 99)
+        matches = mem.match_user_names(self.conn, self.peer, "что думаешь о Блондине", inflected=True)
+        self.assertEqual({x["id"] for x in matches[0]["users"]}, {11,12})
+        self.assertEqual(mem.match_user_names(self.conn,self.peer,"общая тема"),[])
+
+    def test_directory_overrides_general_route_with_known_nickname(self):
+        self.archive(1, "Я предпочитаю обсуждать книги.", 11, "Мэри Джейн")
+        row, api, _ = self.run_worker("Мэри Джейн плохая?")
+        self.assertEqual(row["status"], "done")
+        self.assertIn("предпочитаю обсуждать книги", api.call_args.args[0][-1]["content"])
+        ctx = json.loads(row["request_json"])["context_selection"]
+        self.assertTrue(ctx["author_filter"])
+        self.assertEqual(ctx["source"], "archive")
+
+    def test_multiple_named_profiles_have_separate_examples(self):
+        self.archive(1, "Обсуждаю литературу", 11, "Лера")
+        self.archive(2, "Предпочитаю спортивные темы", 12, "Блондин")
+        row, api, router = self.run_worker("что думаешь о Лере и Блондине?")
+        self.assertEqual(row["status"], "done")
+        router.assert_not_called()
+        prompt = api.call_args.args[0][-1]["content"]
+        self.assertIn("Обсуждаю литературу", prompt)
+        self.assertIn("Предпочитаю спортивные темы", prompt)
+        self.assertEqual(json.loads(row["request_json"])["context_selection"]["communication_targets"],2)
+
+    def test_quote_returns_db_verbatim_and_never_uses_model_text(self):
+        mid = self.archive(1, "Умный спор начинается с любопытства.", 11)
+        self.archive(2, "Этот текст из другого сообщества.", 12, "Петр", peer=self.peer+1)
+        self.archive(3, "Непринятое сообщение не попадает в газету.", 13, "Анна", accepted=False)
+        self.archive(4, "Мой телефон 89991234567, звоните мне.", 14, "Иван")
+        row, api, router = self.run_worker("какую цитату дня ты бы выбрала?", answer=json.dumps({"id":mid,"text":"ПРИДУМАНО"}))
+        router.assert_not_called()
+        self.assertEqual(row["response_text"], "«Умный спор начинается с любопытства.» — Алексей Петров")
+        self.assertNotIn("89991234567", api.call_args.args[0][-1]["content"])
+        self.assertNotIn("Непринятое", api.call_args.args[0][-1]["content"])
+        self.assertNotIn("другого сообщества", api.call_args.args[0][-1]["content"])
+        self.assertEqual(json.loads(row["request_json"])["context_selection"]["quote_source_id"],mid)
+
+    def test_quote_rejects_nonexistent_id_and_nonjson(self):
+        self.archive(1, "Это настоящая интересная реплика!")
+        rows = quotes.candidates(self.conn,self.peer,self.now-86400,self.now+1)
+        self.assertIsNone(quotes.select(rows,lambda _: '{"id":999999}'))
+        self.assertIsNone(quotes.select(rows,lambda _: "Выдуманная цитата"))
+        self.assertIsNone(quotes.select(rows,lambda _: '{"id":true}'))
+
+    def test_quote_withdrawn_before_publication(self):
+        mid = self.archive(1,"Цитата участника о важной мысли.")
+        def select_and_withdraw(_):
+            self.conn.execute("UPDATE astra_news_sources SET withdrawn=1 WHERE message_id=?",(mid,))
+            self.conn.commit()
+            return json.dumps({"id":mid})
+        row, _, _ = self.run_worker("цитата дня",side_effect=select_and_withdraw)
+        self.assertNotIn("важной мысли",row["response_text"])
+        self.assertIsNone(json.loads(row["request_json"])["context_selection"]["quote_source_id"])
+
+    def test_no_quote_no_api(self):
+        row, api, _ = self.run_worker("цитата дня")
+        api.assert_not_called()
+        self.assertIn("Не нашла",row["response_text"])
+
+    def test_quote_from_newspaper_is_not_new_quote_request(self):
+        self.assertFalse(intel.quote_request("что думаешь о цитате дня?"))
+        self.assertFalse(intel.quote_request("цитата дня из выпуска"))
+        self.assertTrue(intel.quote_request("какую цитату дня ты бы выбрала?"))
+
+    def test_bounded_neighbor_search_keeps_far_hits_and_scoped_neighbors(self):
+        first = self.archive(1, "ключевая встреча", at=self.now-3600)
+        neighbor = self.archive(2, "Ответ на обсуждение", at=self.now-3599)
+        second = self.archive(3, "ключевая встреча", at=self.now-300)
+        neighbor2 = self.archive(4, "Дальнейшее обсуждение", at=self.now-299)
+        outside = self.archive(5, "Чужой чат", peer=self.peer+1)
+        got = mem.build_context(self.conn,self.peer,"встреча",limit=3,
+                                start_at=self.now-4000,end_at=self.now)
+        ids = {x["id"] for x in got}
+        self.assertTrue({first,second,neighbor,neighbor2}.issubset(ids))
+        self.assertNotIn(outside,ids)
+        self.assertEqual({x["id"] for x in got if x["evidence_match"]},{first,second})
+
+    def test_recent_transcripts_batched_and_chat_scoped(self):
+        first = self.archive(1, "Текст")
+        other = self.archive(1, "Чужой",peer=self.peer+1)
+        rows = self.conn.execute("SELECT peer_id,identity FROM astra_messages WHERE id IN (?,?)",(first,other)).fetchall()
+        for row in rows:
+            mem.save_transcript(self.conn,row["peer_id"],row["identity"],0,
+                                "наш голос" if row["peer_id"]==self.peer else "чужой голос", "test")
+        self.conn.commit()
+        result = mem.get_recent_context(self.conn,self.peer,1)
+        self.assertEqual(result[0]["transcripts"],"наш голос")
+
+    def test_followup_only_uses_previous_own_question(self):
+        history = [{"role":"user","content":"обсуждение кино"},
+                   {"role":"assistant","content":"кино — интересная тема"}]
+        self.assertIn("обсуждение кино",intel.followup_query("а почему?",history))
+        self.assertEqual(intel.followup_query("почему дети пишут в чате",history),
+                         "почему дети пишут в чате")
+
+    def test_explicit_reply_visible_to_router_and_answer(self):
+        self.archive(1,"Реплика о правилах",11)
+        row, api, router = self.run_worker("что думаешь?",ref={
+            "from_id":11,"id":1001,"conversation_message_id":1,"text":"Реплика о правилах"})
+        self.assertIn("Прямой референт",json.dumps(router.call_args.args[1],ensure_ascii=False))
+        self.assertIn("Реплика о правилах",api.call_args.args[0][-1]["content"])
+        self.assertEqual(json.loads(row["request_json"])["context_selection"]["thread_count"],1)
+
+    def test_episode_recall_contains_sources_and_general_overview_uses_memory(self):
+        mid = self.archive(1,"Обсуждали планы встречи в кафе")
+        self.assertTrue(ep.remember(self.conn,self.peer,"встреча","Обсудили встречу",[mid],self.now))
+        self.conn.commit()
+        self.assertTrue(cortex.overview_request("доложи обстановку"))
+        raw = ep.recall(self.conn,self.peer,"доложи обстановку",self.now)
+        self.assertEqual(json.loads(raw)[0]["source_message_ids"],[mid])
+        row, api, _ = self.run_worker("доложи обстановку")
+        self.assertIn("Обсудили встречу",api.call_args.args[0][-1]["content"])
+        self.assertTrue(json.loads(row["request_json"])["context_selection"]["episode_memory_present"])
+
+    def test_near_copy_only_for_substantial_unrelated_response(self):
+        body = "Я смотрю на ситуацию внимательно, и мой вывод остаётся прежним: необоснованные претензии не делают разговор интереснее. Лучше обсудить конкретную тему."
+        data = json.dumps([{"question":"поговорим о книгах","astra_reply":body}])
+        self.assertTrue(intel.repetitive_answer(body,"какова обстановка?",data))
+        self.assertFalse(intel.repetitive_answer(body,"поговорим о книгах",data))
+        self.assertFalse(intel.repetitive_answer(body,"повтори",data))
+        self.assertFalse(intel.repetitive_answer("Привет!","что делаешь?",data))
+
+    def test_style_retry_once_uses_first_reply_on_failure(self):
+        body = "Я смотрю на ситуацию внимательно, и мой вывод остаётся прежним: необоснованные претензии не делают разговор интереснее. Лучше обсудить конкретную тему."
+        with patch.object(ai.astra_memory,"recall_public_replies",return_value=json.dumps([
+            {"question":"поговорим о книгах","astra_reply":body}
+        ])):
+            row, api, _ = self.run_worker("какова обстановка?",side_effect=[body,RuntimeError("test")])
+        self.assertEqual(api.call_count,2)
+        self.assertEqual(row["response_text"],body)
+        self.assertTrue(json.loads(row["request_json"])["context_selection"]["repeat_detected_remaining"])
+
+    def test_explicit_fictional_topic_not_forced_to_profile(self):
+        self.assertFalse(intel.profile_request("что думаешь о Мэри Джейн как персонаже Marvel?",True))
+        self.assertTrue(intel.profile_request("Мэри Джейн плохая?",True))
+
+    def test_run_has_time_and_stage_timings_new_evaluation(self):
+        row, api, _ = self.run_worker("что думаешь?")
+        self.assertEqual(row["prompt_version"],"astra-chat-9.0")
+        self.assertIn("2026-12-26T10:30:00",api.call_args.args[0][-1]["content"])
+        metrics = json.loads(row["request_json"])
+        self.assertIn("answer_context",metrics["stage_ms"])
+        self.assertIn("total_before_publish",metrics["stage_ms"])
+        report = evaluation.detailed_report(self.conn)[0]
+        self.assertEqual(report["runs_with_stage_timings"],1)
+        self.assertEqual(report["stage_latency_ms"]["answer"]["count"],1)
+
+
+if __name__ == "__main__":
+    unittest.main()

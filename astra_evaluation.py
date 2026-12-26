@@ -58,6 +58,11 @@ def detailed_report(conn):
             """, (version,)).fetchone()[0]
         if "request_json" in columns:
             calls = tokens = runs_with_usage = episode_runs = thread_runs = 0
+            memory_runs = followup_runs = quote_runs = repeat_remaining = 0
+            archive_sizes = {}
+            stage_times = {}
+            timings_present = 0
+            style_retries = 0
             for (raw,) in conn.execute("SELECT request_json FROM astra_ai_runs WHERE prompt_version=?", (version,)):
                 try:
                     data = json.loads(raw)
@@ -69,6 +74,20 @@ def detailed_report(conn):
                 if isinstance(context, dict):
                     episode_runs += bool(context.get("episode_memory_present"))
                     thread_runs += bool(context.get("thread_count"))
+                    memory_runs += bool(context.get("memory_present"))
+                    followup_runs += bool(context.get("followup_context"))
+                    quote_runs += bool(context.get("quote_source_id"))
+                    repeat_remaining += bool(context.get("repeat_detected_remaining"))
+                    size = context.get("archive_selected_count")
+                    if type(size) is int and size >= 0:
+                        key = str(size)
+                        archive_sizes[key] = archive_sizes.get(key, 0) + 1
+                stages = data.get("stage_ms")
+                if isinstance(stages, dict) and stages:
+                    timings_present += 1
+                    for stage, ms in stages.items():
+                        if type(ms) is int and ms >= 0:
+                            stage_times.setdefault(stage, []).append(ms)
                 api_calls = data.get("api_calls")
                 if not isinstance(api_calls, list):
                     continue
@@ -77,6 +96,7 @@ def detailed_report(conn):
                     if not isinstance(call, dict):
                         continue
                     calls += 1
+                    style_retries += call.get("stage") == "style_retry"
                     usage = call.get("usage")
                     if isinstance(usage, dict):
                         n = usage.get("total_tokens")
@@ -89,7 +109,13 @@ def detailed_report(conn):
                 runs_with_usage += measured
             item.update(recorded_api_calls=calls, recorded_tokens=tokens,
                         runs_with_token_usage=runs_with_usage, episode_context_runs=episode_runs,
-                        thread_context_runs=thread_runs)
+                        thread_context_runs=thread_runs, memory_context_runs=memory_runs,
+                        followup_context_runs=followup_runs, confirmed_quote_runs=quote_runs,
+                        style_retry_calls=style_retries, repeat_remaining_runs=repeat_remaining,
+                        archive_selection_sizes=archive_sizes, runs_with_stage_timings=timings_present,
+                        stage_latency_ms={name: {"count": len(values),
+                            "p50": _percentile(values, .50), "p95": _percentile(values, .95)}
+                            for name, values in sorted(stage_times.items())})
     return result
 
 

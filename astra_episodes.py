@@ -58,18 +58,30 @@ def recall(conn, peer, query, now, start_at=None, end_at=None):
         score = astra_cortex.match_score(query, row["topic"]+" "+row["summary"])
         if not score and not broad:
             continue
-        ids = json.loads(row["source_ids_json"])
-        if not ids:
+        try:
+            ids = json.loads(row["source_ids_json"])
+        except (ValueError, TypeError):
             continue
-        marks = ",".join("?" for _ in ids)
-        count = conn.execute(f"SELECT COUNT(*) FROM astra_messages WHERE peer_id=? AND id IN ({marks})",
-                             (peer, *ids)).fetchone()[0]
-        if count != len(ids):
+        if not isinstance(ids, list) or not ids or any(type(i) is not int or i <= 0 for i in ids):
             continue
-        scored.append((score, row))
+        scored.append((score, row, ids))
     scored.sort(key=lambda x: (x[0], x[1]["source_to"], x[1]["id"]), reverse=True)
-    result = [{"topic": row["topic"], "summary": row["summary"],
-               "discussion_from_unix": row["source_from"], "discussion_to_unix": row["source_to"],
-               "source_count": len(json.loads(row["source_ids_json"]))}
-              for _, row in scored[:6]]
+    # Check source survival in batches, never one query per candidate note.
+    all_ids = sorted({i for _, _, ids in scored for i in ids})
+    surviving = set()
+    for offset in range(0, len(all_ids), 400):
+        batch = all_ids[offset:offset+400]
+        marks = ",".join("?" for _ in batch)
+        surviving.update(x[0] for x in conn.execute(
+            f"SELECT id FROM astra_messages WHERE peer_id=? AND id IN ({marks})",
+            (peer, *batch)))
+    result = []
+    for _, row, ids in scored:
+        if not set(ids).issubset(surviving):
+            continue
+        result.append({"topic": row["topic"], "summary": row["summary"],
+                       "discussion_from_unix": row["source_from"], "discussion_to_unix": row["source_to"],
+                       "source_count": len(ids), "source_message_ids": ids})
+        if len(result) >= 6:
+            break
     return json.dumps(result, ensure_ascii=False) if result else ""
