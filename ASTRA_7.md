@@ -1,3 +1,3 @@
-# ASTRA 7.0 — retrieval foundation
+# ASTRA 7.1
 
-Bounded archive selection, fallback keyword search, evidence-preserving neighbor selection, relevance-only memory recall, chronological rendering and response guidance. No new API calls, schema changes or consent changes. Run the full test suite before deployment. Social graph, episodic consolidation and reflection remain future work. Keyword fallback is lexical, not semantic; Russian inflections can still miss matches.
+Includes 7.0 bounded retrieval. FTS text candidates use SQLite rank (ascending); transcript matches are appended and deduplicated. Read-only aggregate operational report: `python astra_evaluation.py --db moderator.db`. Metrics are not semantic quality scores. No new API calls or schema changes. Run full regression tests before deployment. Episodic consolidation, social intelligence and semantic evaluation are not implemented.

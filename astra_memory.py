@@ -571,7 +571,7 @@ def search_messages(conn, peer_id: int, query: str, limit: int = 50,
             SELECT m.* FROM astra_messages_fts f
             JOIN astra_messages m ON m.id=f.rowid
             WHERE astra_messages_fts MATCH ? AND {where}
-            ORDER BY m.created_at DESC, m.id DESC LIMIT ?
+            ORDER BY f.rank ASC, m.created_at DESC, m.id DESC LIMIT ?
         """, (match_query, *params, limit)).fetchall()
     except Exception:
         like_clauses = " AND ".join(["m.text LIKE ?"] * len(words))
@@ -593,7 +593,7 @@ def search_messages(conn, peer_id: int, query: str, limit: int = 50,
     """, (*params, *[f"%{word}%" for word in words], limit)).fetchall()
     for row in transcript_rows:
         found[int(row["id"])] = row
-    ordered = sorted(found.values(), key=lambda row: (row["created_at"], row["id"]), reverse=True)
+    ordered = list(found.values())
     return _attach_transcripts(conn, ordered[:limit])
 
 

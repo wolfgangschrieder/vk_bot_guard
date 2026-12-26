@@ -19,7 +19,7 @@ import config
 import database as db
 
 log = logging.getLogger(__name__)
-PROMPT_VERSION = "astra-chat-7.0"
+PROMPT_VERSION = "astra-chat-7.1"
 API_URL = "https://api.deepseek.com/chat/completions"
 MODEL = os.getenv("ASTRA_DEEPSEEK_MODEL", "deepseek-flash").strip() or "deepseek-flash"
 MAX_CONTEXT_MESSAGES = 450
