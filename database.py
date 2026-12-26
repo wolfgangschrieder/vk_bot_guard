@@ -21,7 +21,12 @@ class Connection(sqlite3.Connection):
 
     def commit(self):
         if not self.atomic_depth:
-            super().commit()
+            with _lock:
+                try:
+                    super().commit()
+                except BaseException:
+                    super().rollback()
+                    raise
 
 
 @contextmanager
@@ -31,6 +36,8 @@ def atomic(conn):
         if conn.atomic_depth:
             yield
             return
+        if conn.in_transaction:
+            conn.rollback()
         conn.execute("BEGIN IMMEDIATE")
         conn.atomic_depth = 1
         try:
@@ -48,11 +55,13 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
     existed = Path(path).exists()
     conn = sqlite3.connect(path, check_same_thread=False, factory=Connection)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA busy_timeout = 15000")
     try:
-        _ensure_schema(conn, path if existed else None)
-        astra_memory.ensure_schema(conn)
-        astra_news.ensure_schema(conn)
+        with _lock:
+            conn.execute("PRAGMA journal_mode = WAL")
+            _ensure_schema(conn, path if existed else None)
+            astra_memory.ensure_schema(conn)
+            astra_news.ensure_schema(conn)
     except BaseException:
         conn.close()
         raise
@@ -689,11 +698,11 @@ def cast_chat_trial_vote(conn: sqlite3.Connection, peer_id: int, user_id: int,
         return "invalid"
     with atomic(conn):
         trial = conn.execute(
-            "SELECT trial_id, target_id, expires_at FROM chat_trials "
+            "SELECT trial_id, target_id, started_at, expires_at FROM chat_trials "
             "WHERE peer_id = ? AND status = 'active' ORDER BY trial_id DESC LIMIT 1",
             (int(peer_id),),
         ).fetchone()
-        if not trial or int(trial["expires_at"]) <= int(now):
+        if not trial or not int(trial["started_at"]) <= int(now) < int(trial["expires_at"]):
             return "closed"
         if int(trial["target_id"]) == int(user_id):
             return "target"

@@ -1,3 +1,4 @@
+import sqlite3
 import logging
 import json
 import hashlib
@@ -1594,7 +1595,9 @@ def handle_court_command(vk, conn, from_id: int, text: str, now: int,
     vote_match = re.fullmatch(r"/(виновен|оправдан)", stripped, re.IGNORECASE)
     if vote_match:
         vote = 1 if vote_match.group(1).casefold() == "виновен" else -1
-        db.cast_chat_trial_vote(conn, peer_id, from_id, vote, int(now))
+        voted_at = message_field(command_message, "date") or int(now)
+        status = db.cast_chat_trial_vote(conn, peer_id, from_id, vote, voted_at)
+        log.info("COURT VOTE: peer=%s user=%s vote=%s status=%s event_time=%s", peer_id, from_id, vote, status, voted_at)
         return True
     return False
 
@@ -1988,6 +1991,14 @@ def finalize_due_chat_trials(vk, conn, now: int | None = None) -> int:
         names = get_user_names(vk, [trial["target_id"], *voter_ids])
 
         with db.atomic(conn):
+            # Do not close a trial while an in-window vote is awaiting inbox retry.
+            pending = conn.execute("SELECT payload, created_at FROM inbox WHERE done_at = 0").fetchall()
+            if any(message_field(m, "peer_id") == int(trial["peer_id"])
+                   and message_text(m).strip().casefold() in ("/виновен", "/оправдан")
+                   and int(trial["started_at"]) <= (message_field(m, "date") or int(row["created_at"])) < int(trial["expires_at"])
+                   for row in pending for m in [json.loads(row["payload"])]):
+                log.warning("COURT: trial=%s waiting for pending votes", trial["trial_id"])
+                continue
             changed = conn.execute(
                 "UPDATE chat_trials SET status = 'closed', finalized_at = ? "
                 "WHERE trial_id = ? AND status = 'active' AND expires_at <= ?",
@@ -3359,15 +3370,17 @@ def handle_new_message(vk, conn, message) -> None:
         identity = f"missing:{uuid.uuid4().hex}"
         log.error("Сообщение без id/cmid: peer=%s", peer_id)
     key = f"message:{peer_id}:{identity}"
+    # Persist the event before any optional archive work.
+    for attempt in range(3):
+        try:
+            db.store_inbox(conn, key, message)
+            break
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or attempt == 2:
+                raise
+            time.sleep(0.2 * (attempt + 1))
     if peer_id == config.CHAT_PEER_ID:
-        # Archive the original incoming event before moderation/command processing.
-        # Tests and a few legacy call sites may pass a plain sqlite3 connection
-        # that already has an open transaction; do not start a nested transaction.
-        with db._lock:
-            astra_memory.archive(conn, message, peer_id)
-            conn.commit()
         astra_stt.schedule(message, peer_id, identity)
-    db.store_inbox(conn, key, message)
     process_inbox(vk, conn)
 
 
@@ -3381,6 +3394,8 @@ def process_inbox(vk, conn):
                 message = json.loads(row["payload"])
                 message_id = message_field(message, "id")
                 peer_id = message_field(message, "peer_id")
+                if peer_id == config.CHAT_PEER_ID:
+                    astra_memory.archive(conn, message, peer_id)
                 # Keep compatibility with pre-upgrade processed message records.
                 if not message_id or db.claim_processed_message(conn, peer_id, message_id):
                     process_message(vk, conn, message)

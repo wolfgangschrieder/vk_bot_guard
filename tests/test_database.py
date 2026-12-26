@@ -17,6 +17,15 @@ class DatabaseTests(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
+    def test_atomic_recovers_after_failed_transaction(self):
+        with self.assertRaises(RuntimeError):
+            with db.atomic(self.conn):
+                self.conn.execute("INSERT INTO inbox(event_key,payload,created_at) VALUES ('failed','{}',1)")
+                raise RuntimeError("simulated failure")
+        self.assertFalse(self.conn.in_transaction)
+        db.store_inbox(self.conn, 'next', {}, now=2)
+        self.assertEqual(self.conn.execute("SELECT event_key FROM inbox").fetchone()[0], 'next')
+
     def test_first_message_is_allowed(self):
         result = db.register_message(self.conn, 1, 2, now=1000)
         self.assertFalse(result["should_mute"])
