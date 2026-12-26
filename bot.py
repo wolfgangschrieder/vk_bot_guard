@@ -711,7 +711,7 @@ def publish_donut_promo(vk, peer_id: int | None = None) -> int:
         "🎵 Отправляй сколько угодно аудиозаписей.\n"
         "👤 Просматривай профили: 5 своих и 5 чужих в день.\n"
         "🎭 Давай по 1 характеристике 5 разным участникам в день.\n"
-        "⭐ Меняй репутацию 3 участникам в день.\n"
+        "⭐ Меняй репутацию 5 участникам в день.\n"
         "💍 Предлагай свадьбу кому угодно.\n\n"
         "Всего 100 ₽/месяц.\n"
         "Оформляй подписку кнопкой ниже!"
@@ -1193,7 +1193,7 @@ def resolve_target_user_id(vk, text: str) -> int:
 
 
 def is_stat_allowed_user(vk, from_id: int) -> bool:
-    """Check /stat access by resolving the configured VK screen names to IDs."""
+    """Check /день access by resolving the configured VK screen names to IDs."""
     allowed_logins = tuple(
         login.strip().lstrip("@")
         for login in config.STAT_ALLOWED_LOGINS
@@ -1209,20 +1209,20 @@ def is_stat_allowed_user(vk, from_id: int) -> bool:
         return True
     cache_key = tuple(sorted(allowed_logins))
     if cache_key not in STAT_ACCESS_CACHE:
-        # A lookup failure must leave the inbox item pending, not silently consume /stat.
+        # A lookup failure must leave the inbox item pending, not silently consume /день.
         profiles = vk.users.get(user_ids=",".join(cache_key))
         allowed_ids = {int(profile.get("id", 0) or 0) for profile in profiles}
         if len(allowed_ids - {0}) < len(cache_key):
-            raise RuntimeError("Не удалось разрешить все аккаунты /stat; задайте STAT_ALLOWED_IDS")
+            raise RuntimeError("Не удалось разрешить все аккаунты /день; задайте STAT_ALLOWED_IDS")
         STAT_ACCESS_CACHE[cache_key] = (allowed_ids | numeric_ids) - {0}
     return int(from_id) in STAT_ACCESS_CACHE[cache_key]
 
 
 def handle_stat_command(vk, conn, from_id: int, text: str, now: int) -> bool:
-    # /stat — закрытая команда. Доступ только у трёх указанных аккаунтов.
+    # /день — закрытая команда. Доступ только у трёх указанных аккаунтов.
     # Команда всегда показывает общую статистику чата 2000000002
     # за текущий день; статистика отдельных пользователей здесь не запрашивается.
-    if not re.fullmatch(r"/stat", text.strip(), re.IGNORECASE):
+    if not re.fullmatch(r"/день", text.strip(), re.IGNORECASE):
         return False
 
     if not is_stat_allowed_user(vk, from_id):
@@ -1585,7 +1585,7 @@ def handle_court_command(vk, conn, from_id: int, text: str, now: int,
             "🗳 У вас есть 5 минут, чтобы вынести вердикт:\n\n"
             "/виновен — поддержать обвинение\n"
             "/оправдан — поддержать защиту\n\n"
-            "Голосуйте внимательно! В случае доказательства вины — мут на 1 час!\n"
+            "Голосуйте внимательно! В случае доказательства вины — мут на 2 часа!\n"
             f"Заседание завершится в {deadline}."
         )
         send_bot_message(vk, message, peer_id=peer_id)
@@ -2015,11 +2015,11 @@ def finalize_due_chat_trials(vk, conn, now: int | None = None) -> int:
             if guilty:
                 mute_queued = apply_mute(
                     vk, int(trial["peer_id"]), target_id,
-                    reason="Решение Суда чата", duration_seconds=3600, now=timestamp,
+                    reason="Решение Суда чата", duration_seconds=3600, now=timestamp, hourly_segments=2,
                 )
                 if mute_queued:
                     result_lines.append(
-                        f"{target_name} отправляется на час подумать о своём поведении. Мут выдан."
+                        f"{target_name} отправляется на два часа подумать о своём поведении. Мут выдан."
                     )
                 else:
                     result_lines.append(
@@ -2562,8 +2562,6 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
     lines = [f"👤 {mention(target_id, names.get(target_id))}"]
     if target_id in config.ADMIN_IDS:
         lines.append("🛡️ АДМИНИСТРАТОР ЧАТА")
-    if weekly_lottery.has_won(conn, target_id):
-        lines.append("🏆 Победитель ASTRA WEEKLY лотерея")
 
     lines.extend([
         f"⭐ Репутация: {reputation:+d}",
@@ -2590,7 +2588,7 @@ def handle_profile_command(vk, conn, from_id: int, text: str, now: int,
                 manual_until, config.CHAT_TZ
             ).strftime("%d.%m.%Y")
             lines.append(f"📅 Подписка до: {expiry_text}")
-    else:
+    elif target_id not in config.ADMIN_IDS:
         lines.extend([
             "💎 Don Premium — расширенные возможности чата",
             "Оформи подписку и получи доступ к дополнительным функциям",
@@ -2739,7 +2737,7 @@ def handle_reputation_command(
         week_key,
         now,
         is_admin=from_id in config.ADMIN_IDS,
-        is_premium=db.is_premium_user(conn, from_id),
+        is_premium=db.is_premium_user(conn, from_id, now),
         premium_daily_limit=config.REPUTATION_DAILY_LIMIT_PREMIUM,
     ):
         # Исчерпание недельной квоты и повторная оценка того же человека
@@ -3800,13 +3798,6 @@ def scheduler_tick(vk, conn, now=None):
                     if now - ad_at > timedelta(minutes=config.DONUT_PROMO_LATE_WINDOW_MINUTES):
                         db.claim_scheduler_event(conn, key, int(now.timestamp()))
                     elif publish_chat_ad(vk):
-                        db.claim_scheduler_event(conn, key, int(now.timestamp()))
-            monday_noon = midnight.replace(hour=12)
-            if cursor.weekday() == 0 and lower < monday_noon <= now:
-                start_date = cursor - timedelta(days=7)
-                key = f"weekly:{start_date.isoformat()}"
-                if not db.scheduler_event_claimed(conn, key):
-                    if publish_weekly_stats(vk, conn, start_date, cursor):
                         db.claim_scheduler_event(conn, key, int(now.timestamp()))
             rules_at = midnight.replace(hour=config.RULES_POST_HOUR)
             if cursor.weekday() == 2 and lower < rules_at <= now:

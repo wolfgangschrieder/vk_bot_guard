@@ -526,7 +526,7 @@ class DatabaseTests(unittest.TestCase):
         ), "applied")
         self.assertEqual(db.get_user_characteristics(self.conn, 2), {})
 
-    def test_premium_reputation_allows_three_distinct_targets_daily_and_one_target_weekly(self):
+    def test_premium_reputation_allows_three_distinct_targets_daily_and_one_target_daily(self):
         first_day = int(datetime(2026, 10, 9, 12, tzinfo=config.CHAT_TZ).timestamp())
         next_day = int(datetime(2026, 10, 10, 12, tzinfo=config.CHAT_TZ).timestamp())
         self.assertTrue(db.add_reputation_vote(
@@ -549,7 +549,7 @@ class DatabaseTests(unittest.TestCase):
             self.conn, 10, 23, 1, "2026-W41", now=first_day + 4,
             is_premium=True, premium_daily_limit=3,
         ))
-        self.assertFalse(db.add_reputation_vote(
+        self.assertTrue(db.add_reputation_vote(
             self.conn, 10, 20, -1, "2026-W41", now=next_day,
             is_premium=True, premium_daily_limit=3,
         ))

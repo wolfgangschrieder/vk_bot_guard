@@ -191,7 +191,7 @@ class BotTests(unittest.TestCase):
     def test_airhead_alias_keeps_existing_trait_key(self):
         bot.handle_new_message(self.vk, self.conn, self.message('/воздухан + @id2', uid=99))
         self.assertEqual(db.get_user_characteristics(self.conn, 2), {'вохдухан': 1})
-        self.assertIn('Воздухан', self.queued('send')[0]['message'])
+        self.assertIn('Вохдухан', self.queued('send')[0]['message'])
 
     def test_lexicon_uses_whole_words_and_phrases(self):
         for word in ('компания', 'температура', 'олимпиада'):
@@ -653,7 +653,7 @@ class BotTests(unittest.TestCase):
         )
         self.assertTrue(db.scheduler_event_claimed(self.conn, 'rules-post:2026-11-18'))
 
-    def test_court_is_admin_only_and_opens_for_ten_minutes(self):
+    def test_court_is_admin_only_and_opens_for_five_minutes(self):
         bot.handle_new_message(self.vk, self.conn, self.message('/суд + @id2', uid=10))
         self.assertEqual(self.queued('send'), [])
         self.assertEqual(len(self.queued('delete')), 1)
@@ -691,7 +691,7 @@ class BotTests(unittest.TestCase):
         self.assertIn('Подсудимый свободен!', result)
         self.assertEqual(self.queued('mute'), [])
 
-    def test_court_majority_guilty_queues_one_hour_mute_and_lists_voters(self):
+    def test_court_majority_guilty_queues_two_hour_mute_and_lists_voters(self):
         bot.handle_new_message(self.vk, self.conn, self.message('/суд + @id2', uid=99))
         bot.handle_new_message(self.vk, self.conn, self.message('/виновен', uid=3, mid=2))
         bot.handle_new_message(self.vk, self.conn, self.message('/виновен', uid=4, mid=3))
@@ -707,9 +707,11 @@ class BotTests(unittest.TestCase):
         self.assertIn('Вердикт: ВИНОВЕН.', result)
         self.assertIn('Мут выдан.', result)
         mutes = self.queued('mute')
-        self.assertEqual(len(mutes), 1)
+        self.assertEqual(len(mutes), 2)
         self.assertEqual(mutes[0]['user_id'], 2)
         self.assertEqual(mutes[0]['until'] - mutes[0]['requested_at'], 3600)
+        self.assertEqual(mutes[1]['requested_at'], mutes[0]['until'])
+        self.assertEqual(mutes[1]['until'] - mutes[1]['requested_at'], 3600)
 
     def test_nomination_is_admin_only_and_winning_is_saved_in_profile(self):
         bot.handle_new_message(self.vk, self.conn,
@@ -1507,7 +1509,7 @@ class BotTests(unittest.TestCase):
         bot.handle_new_message(self.vk, self.conn, self.message('/топ'))
         self.assertIn('нет участников с положительной репутацией', self.queued('send')[-1]['message'])
 
-    def test_premium_reputation_allows_three_people_per_day_and_each_once_per_week(self):
+    def test_premium_reputation_allows_five_people_per_day_and_each_once_per_day(self):
         event = {
             'event_id': 'premium-reputation', 'type': 'donut_subscription_create',
             'object': {'user_id': 1, 'amount': config.PREMIUM_DONUT_MIN_AMOUNT_RUB},
@@ -1523,10 +1525,14 @@ class BotTests(unittest.TestCase):
         self.assertEqual(db.get_reputation(self.conn, 2), 1)
         self.assertEqual(db.get_reputation(self.conn, 3), -1)
         self.assertEqual(db.get_reputation(self.conn, 4), 1)
-        self.assertEqual(db.get_reputation(self.conn, 5), 0)
+        bot.handle_new_message(self.vk, self.conn, self.message('/rep @id6', uid=1, mid=7))
+        bot.handle_new_message(self.vk, self.conn, self.message('/rep @id7', uid=1, mid=8))
+        self.assertEqual(db.get_reputation(self.conn, 5), 1)
+        self.assertEqual(db.get_reputation(self.conn, 6), 1)
+        self.assertEqual(db.get_reputation(self.conn, 7), 0)
         self.assertEqual(db.get_reputation(self.conn, 1), 0)
-        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM reputation_votes WHERE giver_id = 1').fetchone()[0], 3)
-        self.assertEqual(len(self.queued('send')), 4)
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM reputation_votes WHERE giver_id = 1').fetchone()[0], 5)
+        self.assertEqual(len(self.queued('send')), 6)
 
     def test_admin_reputation_is_unlimited_but_self_vote_is_forbidden(self):
         bot.handle_new_message(self.vk, self.conn, self.message('/rep + @id2', uid=99, mid=1))
@@ -1572,7 +1578,7 @@ class BotTests(unittest.TestCase):
         })
 
     def test_violations_commands_service_events_not_in_activity(self):
-        events = [self.message('/stat', mid=1), self.message('+79991234567', mid=2),
+        events = [self.message('/день', mid=1), self.message('+79991234567', mid=2),
                   self.message('', mid=3, action={'type': 'chat_invite_user'}),
                   self.message('/unknown', mid=4)]
         for event in events:
@@ -1797,21 +1803,21 @@ class BotTests(unittest.TestCase):
 
     def test_stat_failure_stays_pending_then_access_is_cached(self):
         self.vk.users.get.side_effect = OSError('timeout')
-        bot.handle_new_message(self.vk, self.conn, self.message('/stat', uid=10))
+        bot.handle_new_message(self.vk, self.conn, self.message('/день', uid=10))
         self.assertEqual(self.conn.execute('SELECT done_at FROM inbox').fetchone()[0], 0)
         self.vk.users.get.side_effect = self.profiles
         self.conn.execute('UPDATE inbox SET next_attempt = 0')
         self.conn.commit()
         bot.process_inbox(self.vk, self.conn)
         self.assertEqual(len(self.queued('send')), 1)
-        bot.handle_new_message(self.vk, self.conn, self.message('/stat', uid=20, mid=2))
+        bot.handle_new_message(self.vk, self.conn, self.message('/день', uid=20, mid=2))
         self.assertEqual(len(self.queued('send')), 2)
         self.assertEqual(self.vk.users.get.call_count, 2)
 
     def test_stat_numeric_ids_no_lookup_and_unapproved_user_silent(self):
         with patch.object(config, 'STAT_ALLOWED_IDS', {10, 20, 1122341522}):
-            bot.handle_new_message(self.vk, self.conn, self.message('/stat', uid=10))
-            bot.handle_new_message(self.vk, self.conn, self.message('/stat', uid=30, mid=2))
+            bot.handle_new_message(self.vk, self.conn, self.message('/день', uid=10))
+            bot.handle_new_message(self.vk, self.conn, self.message('/день', uid=30, mid=2))
         self.assertEqual(len(self.queued('send')), 1)
         self.vk.users.get.assert_not_called()
 

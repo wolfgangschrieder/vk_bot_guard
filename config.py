@@ -76,7 +76,7 @@ PROFILE_DAILY_LIMIT_REGULAR = 2
 PROFILE_DAILY_LIMIT_PREMIUM = 5
 CHARACTERISTIC_WEEKLY_LIMIT_REGULAR = 1
 CHARACTERISTIC_DAILY_LIMIT_PREMIUM = 5
-REPUTATION_DAILY_LIMIT_PREMIUM = 3
+REPUTATION_DAILY_LIMIT_PREMIUM = 5
 BOT_REASON_DELETE_SECONDS = 10 * 60
 SOCIAL_MUTE_NOTICE_DELETE_SECONDS = 5 * 60
 ALL_COMMAND_DELETE_SECONDS = 60
@@ -307,7 +307,7 @@ CHAT_CHARACTERISTICS = (
     ("мажор", "💸", "Мажор"),
     ("анимэшник", "🎌", "Анимэшник"),
     ("тролль", "🧌", "Тролль"),
-    ("вохдухан", "💨", "Воздухан"),
+    ("вохдухан", "💨", "Вохдухан"),
     ("леди", "👒", "Леди"),
     ("красотка", "💄", "Красотка"),
     ("хабалка", "🗣️", "Хабалка"),

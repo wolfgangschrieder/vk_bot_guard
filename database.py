@@ -2159,7 +2159,7 @@ def add_reputation_vote(
     *,
     is_admin: bool = False,
     is_premium: bool = False,
-    premium_daily_limit: int = 3,
+    premium_daily_limit: int = 5,
 ) -> bool:
     if giver_id == receiver_id or value not in (-1, 1):
         return False
@@ -2167,13 +2167,6 @@ def add_reputation_vote(
     timestamp = int(time.time()) if now is None else int(now)
     with atomic(conn):
         if not is_admin:
-            same_receiver = conn.execute(
-                "SELECT 1 FROM reputation_votes WHERE giver_id = ? AND receiver_id = ? AND week_key = ? LIMIT 1",
-                (giver_id, receiver_id, week_key),
-            ).fetchone()
-            if same_receiver:
-                return False
-
             if is_premium:
                 local_date = datetime.fromtimestamp(timestamp, config.CHAT_TZ).date()
                 day_start = int(datetime.combine(
@@ -2182,6 +2175,11 @@ def add_reputation_vote(
                 day_end = int(datetime.combine(
                     local_date + timedelta(days=1), datetime.min.time(), tzinfo=config.CHAT_TZ
                 ).timestamp())
+                if conn.execute(
+                    "SELECT 1 FROM reputation_votes WHERE giver_id = ? AND receiver_id = ? AND created_at >= ? AND created_at < ? LIMIT 1",
+                    (giver_id, receiver_id, day_start, day_end),
+                ).fetchone():
+                    return False
                 distinct_receivers_today = conn.execute(
                     "SELECT COUNT(DISTINCT receiver_id) FROM reputation_votes "
                     "WHERE giver_id = ? AND created_at >= ? AND created_at < ?",
