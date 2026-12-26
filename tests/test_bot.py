@@ -665,7 +665,7 @@ class BotTests(unittest.TestCase):
         self.assertIn('Обвиняется во всех грехах мира!', payload['message'])
         self.assertIn('/виновен — поддержать обвинение', payload['message'])
         self.assertIn('/оправдан — поддержать защиту', payload['message'])
-        self.assertIn('мут на 1 час', payload['message'])
+        self.assertIn('мут на 2 часа', payload['message'])
         self.assertEqual(payload['peer_id'], config.CHAT_PEER_ID)
         trial = db.get_active_chat_trial(self.conn, config.CHAT_PEER_ID)
         self.assertEqual(trial['target_id'], 2)
@@ -1441,7 +1441,7 @@ class BotTests(unittest.TestCase):
     def test_public_menu_has_profile_and_user_guide_buttons(self):
         bot.handle_new_message(self.vk, self.conn, self.message('/menu', uid=1))
         payload = self.queued('send')[0]
-        self.assertIn('/profile', payload['message'])
+        self.assertIn('/профиль @username', payload['message'])
         self.assertTrue(payload['temporary'])
         self.assertEqual(payload['delay'], 120)
         self.assertEqual(payload['keyboard']['buttons'][0][0]['action'], {
@@ -2041,7 +2041,7 @@ class BotTests(unittest.TestCase):
         self.assertIn('\n\n', ads[0]['message'])
         self.assertEqual(ads[0]['keyboard'], bot.chat_donation_keyboard())
 
-    def test_scheduler_catches_midnight_king_and_weekly_report(self):
+    def test_scheduler_catches_midnight_king_without_weekly_report(self):
         sunday = datetime(2026, 10, 11, 23, 30, tzinfo=config.CHAT_TZ)
         db.record_message(self.conn, 42, int(sunday.timestamp()))
         # Establish checkpoint without generating first-start catchup output.
@@ -2052,7 +2052,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(db.get_hero_title(self.conn, 'week', '2026-10-12'), (42, 1))
         reports = [p['message'] for p in self.queued('send')]
         self.assertTrue(any('ГЕРОЙ ДНЯ' in text for text in reports))
-        self.assertTrue(any('ИТОГИ НЕДЕЛИ' in text for text in reports))
+        self.assertFalse(any('ИТОГИ НЕДЕЛИ' in text for text in reports))
         count = len(reports)
         bot.scheduler_tick(self.vk, self.conn, monday)
         self.assertEqual(len(self.queued('send')), count)
