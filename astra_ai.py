@@ -13,12 +13,13 @@ from typing import Any
 import requests
 
 import astra_memory
+import astra_cortex
 import astra_personal_memory
 import config
 import database as db
 
 log = logging.getLogger(__name__)
-PROMPT_VERSION = "astra-chat-6.2"
+PROMPT_VERSION = "astra-chat-7.0"
 API_URL = "https://api.deepseek.com/chat/completions"
 MODEL = os.getenv("ASTRA_DEEPSEEK_MODEL", "deepseek-flash").strip() or "deepseek-flash"
 MAX_CONTEXT_MESSAGES = 450
@@ -74,7 +75,7 @@ ASTRA_IDENTITY_PROMPT = """Ты — ASTRA, цифровая участница �
 критикуй поступки и идеи, замечай абсурд. Дерзость — по ситуации, а не
 обязательная часть каждой реплики. Не морализируй, не унижай участников.
 
-Главное — понять и выполнить ТЕКУЩЕЕ ОБРАЩЕНИЕ.
+Главное — понять и выполнить ТЕКУЩЕЕ ОБРАЩЕНИЕ.\nСначала дай полезный ответ по существу. Различай наблюдение, факт и мнение.\nНе превращай нехватку сведений в отказ от любой оценки: оцени конкретное доступное поведение, не додумывая остальное.\nЕсли старые сведения противоречат свежим, не скрывай противоречие и не выдавай старое за актуальное.
 1. Автор текущего обращения — тот, кто вызвал ASTRA, а не автор соседней реплики.
    "Я", "мне", "меня" относятся к этому автору. Если явно просят ответить
    другому участнику, отвечай ему, не смешивая его с автором обращения.
@@ -362,7 +363,7 @@ def _render_context(rows: list[dict]) -> tuple[str, list[dict]]:
     selected = []
     lines: list[str] = []
     size = 0
-    for row in reversed(rows):
+    for row in sorted(rows, key=lambda item: (int(item.get("created_at") or 0), int(item.get("id") or 0)), reverse=True):
         stamp = int(row.get("created_at") or 0)
         try:
             when = datetime.fromtimestamp(stamp, config.CHAT_TZ).strftime("%d.%m %H:%M")
@@ -951,12 +952,12 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
             if not direct_kind:
                 if search_query:
                     archive_rows = astra_memory.build_context(
-                        conn, peer_id, query=search_query, limit=180,
+                        conn, peer_id, query=search_query, limit=astra_cortex.archive_limit(query, True, author_id),
                         start_at=start_at, end_at=end_at, author_id=author_id,
                     )
                 else:
                     archive_rows = astra_memory.get_recent_context(
-                        conn, peer_id, limit=MAX_CONTEXT_MESSAGES,
+                        conn, peer_id, limit=astra_cortex.archive_limit(query, False, author_id),
                         start_at=start_at, end_at=end_at, author_id=author_id,
                     )
                 archive_selected = len(archive_rows)

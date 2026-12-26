@@ -636,7 +636,14 @@ def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
                   author_id: int | None = None) -> list[dict]:
     """Return query-relevant messages; recent context is used when query is empty."""
     if query and query.strip():
+        import astra_cortex
         rows = search_messages(conn, peer_id, query, limit, start_at, end_at, author_id)
+        if not rows:
+            found = {}
+            for variant in astra_cortex.search_variants(query)[1:]:
+                for row in search_messages(conn, peer_id, variant, min(limit, 20), start_at, end_at, author_id):
+                    found[int(row["id"])] = row
+            rows = sorted(found.values(), key=lambda row: (row["created_at"], row["id"]), reverse=True)[:limit]
         # Add nearby context around matches so replies and conversational tone survive.
         ids = [row["id"] for row in rows]
         if not ids:
@@ -662,10 +669,8 @@ def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
             ORDER BY m.created_at DESC LIMIT ?
         """, (*params, min(200, limit * 2))).fetchall()
         # Merge selected matches and their nearby records, preserving chronological order.
-        by_id = {row["id"]: dict(row) for row in rows}
-        by_id.update({row["id"]: dict(row) for row in neighbors})
-        selected = sorted(by_id.values(), key=lambda item: (item["created_at"], item["id"]))
-        return _attach_transcripts(conn, selected[-min(200, limit * 2):])
+        selected = astra_cortex.select_evidence(rows, [dict(row) for row in neighbors], min(200, limit * 2))
+        return _attach_transcripts(conn, selected)
     return get_recent_context(conn, peer_id, limit, start_at, end_at, author_id)
 
 

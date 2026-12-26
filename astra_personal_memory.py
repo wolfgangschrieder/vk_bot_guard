@@ -427,8 +427,8 @@ def recall(conn, user_id, query, run_id):
                 WHERE peer_id=? AND subject_id=? AND is_active=1 AND updated_at>=?
                 ORDER BY updated_at DESC,id DESC LIMIT 200
             """, (peer,subject,now-NOTE_TTL)).fetchall()
-            ranked = sorted(rows, key=lambda row:(len(terms & _terms(row["topic"]+" "+row["note"])),
-                                                   row["updated_at"]),reverse=True)
+            import astra_cortex
+            ranked = astra_cortex.rank_notes(rows, query)
             for row in ranked[:5 if subject else 6]:
                 notes.append({"scope":"собственное общение" if subject else "чат",
                               "kind":row["kind"],"topic":row["topic"],"note":row["note"]})
