@@ -14,7 +14,7 @@ from typing import Any, Iterable
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MAX_FORWARD_DEPTH = 5
 MAX_JSON_CHARS = 200_000
 
@@ -336,6 +336,37 @@ def ensure_schema(conn) -> None:
             ON astra_public_replies(peer_id, published_at, outbox_id);
         CREATE INDEX IF NOT EXISTS idx_astra_public_replies_run
             ON astra_public_replies(run_id);
+        CREATE INDEX IF NOT EXISTS idx_astra_messages_cmid
+            ON astra_messages(peer_id, cmid);
+        CREATE INDEX IF NOT EXISTS idx_astra_messages_vk_id
+            ON astra_messages(peer_id, vk_message_id);
+        CREATE INDEX IF NOT EXISTS idx_astra_public_replies_cmid
+            ON astra_public_replies(peer_id, cmid);
+        CREATE INDEX IF NOT EXISTS idx_astra_public_replies_vk_id
+            ON astra_public_replies(peer_id, vk_message_id);
+        CREATE TABLE IF NOT EXISTS astra_episodes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            peer_id INTEGER NOT NULL,
+            topic TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            source_ids_json TEXT NOT NULL,
+            source_from INTEGER NOT NULL,
+            source_to INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(peer_id, source_ids_json)
+        );
+        CREATE INDEX IF NOT EXISTS idx_astra_episodes_peer_time
+            ON astra_episodes(peer_id, source_to, id);
+        CREATE TABLE IF NOT EXISTS astra_reply_feedback (
+            peer_id INTEGER NOT NULL,
+            run_id INTEGER NOT NULL,
+            voter_id INTEGER NOT NULL,
+            rating INTEGER NOT NULL CHECK(rating IN (-1,1)),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(peer_id, run_id, voter_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_astra_reply_feedback_run
+            ON astra_reply_feedback(run_id);
         CREATE TABLE IF NOT EXISTS astra_request_charges (
             run_id INTEGER PRIMARY KEY,
             user_id INTEGER NOT NULL,
@@ -565,6 +596,8 @@ def search_messages(conn, peer_id: int, query: str, limit: int = 50,
     if not words:
         return []
     match_query = " AND ".join('"' + word.replace('"', '""') + '"' for word in words)
+    conn.create_function("astra_fold", 1, lambda v: str(v or "").casefold().replace("ё", "е"), deterministic=True)
+    folded_words = [w.casefold().replace("ё", "е") for w in words]
     rows = []
     try:
         rows = conn.execute(f"""
@@ -573,28 +606,58 @@ def search_messages(conn, peer_id: int, query: str, limit: int = 50,
             WHERE astra_messages_fts MATCH ? AND {where}
             ORDER BY f.rank ASC, m.created_at DESC, m.id DESC LIMIT ?
         """, (match_query, *params, limit)).fetchall()
+        if not rows:
+            import astra_cortex
+            roots = [astra_cortex.word_root(word) for word in words]
+            if roots != words:
+                prefix_query = " AND ".join(
+                    '"' + root.replace('"', '""') + '"' + ("*" if root != word and len(root) >= 5 else "")
+                    for root, word in zip(roots, words)
+                )
+                rows = conn.execute(f"""
+                    SELECT m.* FROM astra_messages_fts f
+                    JOIN astra_messages m ON m.id=f.rowid
+                    WHERE astra_messages_fts MATCH ? AND {where}
+                    ORDER BY f.rank ASC,m.created_at DESC,m.id DESC LIMIT ?
+                """, (prefix_query, *params, limit)).fetchall()
     except Exception:
-        like_clauses = " AND ".join(["m.text LIKE ?"] * len(words))
+        like_clauses = " AND ".join(["instr(astra_fold(m.text), ?) > 0"] * len(words))
         rows = conn.execute(f"""
             SELECT m.* FROM astra_messages m
             WHERE {where} AND {like_clauses}
             ORDER BY m.created_at DESC, m.id DESC LIMIT ?
-        """, (*params, *[f"%{word}%" for word in words], limit)).fetchall()
+        """, (*params, *folded_words, limit)).fetchall()
 
-    found = {int(row["id"]): row for row in rows}
     # Voice transcripts are stored separately and searched independently from text.
-    transcript_clauses = " AND ".join(["t.transcript LIKE ?"] * len(words))
+    transcript_clauses = " AND ".join(["instr(astra_fold(t.transcript), ?) > 0"] * len(words))
     transcript_rows = conn.execute(f"""
         SELECT DISTINCT m.* FROM astra_messages m
         JOIN astra_transcripts t
           ON t.peer_id=m.peer_id AND t.message_identity=m.identity AND t.status='done'
         WHERE {where} AND {transcript_clauses}
         ORDER BY m.created_at DESC, m.id DESC LIMIT ?
-    """, (*params, *[f"%{word}%" for word in words], limit)).fetchall()
-    for row in transcript_rows:
-        found[int(row["id"])] = row
-    ordered = list(found.values())
-    return _attach_transcripts(conn, ordered[:limit])
+    """, (*params, *folded_words, limit)).fetchall()
+    if not transcript_rows:
+        import astra_cortex
+        roots = [astra_cortex.word_root(word) for word in folded_words]
+        if roots != folded_words:
+            transcript_rows = conn.execute(f"""
+                SELECT DISTINCT m.* FROM astra_messages m JOIN astra_transcripts t
+                ON t.peer_id=m.peer_id AND t.message_identity=m.identity AND t.status='done'
+                WHERE {where} AND {transcript_clauses}
+                ORDER BY m.created_at DESC,m.id DESC LIMIT ?
+            """, (*params, *roots, limit)).fetchall()
+    # Interleave the independently ranked streams; abundant text hits must
+    # not hide matching voice messages. Deduplicate by real archive row.
+    found = {}
+    for i in range(max(len(rows), len(transcript_rows))):
+        for stream in (rows, transcript_rows):
+            if i < len(stream):
+                row = stream[i]
+                found.setdefault(int(row["id"]), row)
+        if len(found) >= limit:
+            break
+    return _attach_transcripts(conn, list(found.values())[:limit])
 
 
 def get_recent_context(conn, peer_id: int, limit: int = 100,
@@ -643,7 +706,10 @@ def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
             for variant in astra_cortex.search_variants(query)[1:]:
                 for row in search_messages(conn, peer_id, variant, min(limit, 20), start_at, end_at, author_id):
                     found[int(row["id"])] = row
-            rows = sorted(found.values(), key=lambda row: (row["created_at"], row["id"]), reverse=True)[:limit]
+            rows = sorted(found.values(), key=lambda row: (
+                astra_cortex.match_score(query, str(row.get("text") or "") + " " +
+                                        str(row.get("transcripts") or "")),
+                row["created_at"], row["id"]), reverse=True)[:limit]
         # Add nearby context around matches so replies and conversational tone survive.
         ids = [row["id"] for row in rows]
         if not ids:
@@ -660,17 +726,21 @@ def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
             params.append(int(end_at))
         period_filter = (" AND " + " AND ".join(filters)) if filters else ""
         neighbors = conn.execute(f"""
-            SELECT DISTINCT m.* FROM astra_messages m
-            WHERE m.peer_id=? AND EXISTS (
-                SELECT 1 FROM astra_messages x
-                WHERE x.id IN ({placeholders})
-                  AND m.created_at BETWEEN x.created_at-300 AND x.created_at+300
-            ){period_filter}
-            ORDER BY m.created_at DESC LIMIT ?
+            SELECT m.*, MIN(ABS(m.created_at-x.created_at)) AS evidence_distance
+            FROM astra_messages m JOIN astra_messages x
+              ON m.peer_id=x.peer_id AND m.created_at BETWEEN x.created_at-300 AND x.created_at+300
+            WHERE m.peer_id=? AND x.id IN ({placeholders}){period_filter}
+            GROUP BY m.id
+            ORDER BY evidence_distance ASC,m.created_at DESC,m.id DESC LIMIT ?
         """, (*params, min(200, limit * 2))).fetchall()
         # Merge selected matches and their nearby records, preserving chronological order.
         selected = astra_cortex.select_evidence(rows, [dict(row) for row in neighbors], min(200, limit * 2))
-        return _attach_transcripts(conn, selected)
+        result = _attach_transcripts(conn, selected)
+        hit_ranks = {mid: index for index, mid in enumerate(ids)}
+        for row in result:
+            row["evidence_match"] = int(row["id"]) in hit_ranks
+            row["evidence_rank"] = hit_ranks.get(int(row["id"]), 999)
+        return result
     return get_recent_context(conn, peer_id, limit, start_at, end_at, author_id)
 
 
@@ -885,9 +955,17 @@ def recall_public_replies(conn, peer_id: int, query: str, now: int) -> str:
     records = []
     for row in sorted(rows.values(), key=lambda r: (r["published_at"], r["outbox_id"])):
         request = json.loads(row["request_json"])
-        records.append({"published_at": row["published_at"], "author_of_question": row["name"] or "участник",
-                        "question": str(request.get("query") or row["command"])[:160],
-                        "astra_reply": row["body"][:280]})
+        record = {"published_at": row["published_at"], "author_of_question": row["name"] or "участник",
+                  "question": str(request.get("query") or row["command"])[:160],
+                  "astra_reply": row["body"][:280]}
+        negative = conn.execute("""
+            SELECT 1 FROM astra_reply_feedback f JOIN astra_public_replies p ON p.run_id=f.run_id
+            AND p.peer_id=f.peer_id
+            WHERE p.outbox_id=? AND f.rating=-1 LIMIT 1
+        """, (row["outbox_id"],)).fetchone()
+        if negative:
+            record["negative_feedback_exists"] = True
+        records.append(record)
     # Keep valid JSON instead of cutting through text/markup at the limit.
     while records:
         rendered = json.dumps(records, ensure_ascii=False)

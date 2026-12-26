@@ -1,8 +1,10 @@
-"""Read-only operational quality report. No user text or identifiers exported."""
+"""Read-only operational evaluation. No chat content, user IDs or secrets exported."""
 import argparse
 import json
+import math
 import sqlite3
 from pathlib import Path
+
 
 def report(conn):
     rows = conn.execute("""
@@ -16,9 +18,85 @@ def report(conn):
     keys = ("version","runs","done","failed","mean_duration_seconds","mean_answer_chars")
     return [dict(zip(keys,row)) for row in rows]
 
+
+def _percentile(values, p):
+    values = sorted(values)
+    return values[max(0, math.ceil(len(values)*p)-1)] if values else None
+
+
+def detailed_report(conn):
+    """Aggregate metrics, compatible with databases from older ASTRA versions."""
+    result = report(conn)
+    tables = {x[0] for x in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    columns = {x[1] for x in conn.execute("PRAGMA table_info(astra_ai_runs)")}
+    for item in result:
+        version = item["version"]
+        durations = [x[0] for x in conn.execute("""
+            SELECT completed_at-created_at FROM astra_ai_runs WHERE prompt_version=?
+            AND status='done' AND completed_at>=created_at
+        """, (version,))]
+        item["p50_done_seconds"] = _percentile(durations, .50)
+        item["p95_done_seconds"] = _percentile(durations, .95)
+        item["done_over_75_seconds"] = sum(n>75 for n in durations)
+        item["short_answers_250_or_less"] = conn.execute("""
+            SELECT COUNT(*) FROM astra_ai_runs WHERE prompt_version=? AND status='done'
+            AND length(response_text) BETWEEN 1 AND 250
+        """, (version,)).fetchone()[0]
+        item["feedback_positive"] = item["feedback_negative"] = None
+        if "astra_reply_feedback" in tables and "id" in columns:
+            item["feedback_positive"], item["feedback_negative"] = conn.execute("""
+                SELECT COALESCE(SUM(f.rating=1),0),COALESCE(SUM(f.rating=-1),0)
+                FROM astra_reply_feedback f JOIN astra_ai_runs r ON r.id=f.run_id AND r.peer_id=f.peer_id
+                WHERE r.prompt_version=?
+            """, (version,)).fetchone()
+        item["confirmed_delivered_runs"] = None
+        if "astra_public_replies" in tables and "id" in columns:
+            item["confirmed_delivered_runs"] = conn.execute("""
+                SELECT COUNT(DISTINCT p.run_id) FROM astra_public_replies p
+                JOIN astra_ai_runs r ON r.id=p.run_id AND r.peer_id=p.peer_id
+                WHERE r.prompt_version=?
+            """, (version,)).fetchone()[0]
+        if "request_json" in columns:
+            calls = tokens = runs_with_usage = episode_runs = thread_runs = 0
+            for (raw,) in conn.execute("SELECT request_json FROM astra_ai_runs WHERE prompt_version=?", (version,)):
+                try:
+                    data = json.loads(raw)
+                    if not isinstance(data, dict):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                context = data.get("context_selection") or {}
+                if isinstance(context, dict):
+                    episode_runs += bool(context.get("episode_memory_present"))
+                    thread_runs += bool(context.get("thread_count"))
+                api_calls = data.get("api_calls")
+                if not isinstance(api_calls, list):
+                    continue
+                measured = False
+                for call in api_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    calls += 1
+                    usage = call.get("usage")
+                    if isinstance(usage, dict):
+                        n = usage.get("total_tokens")
+                        if type(n) is not int:
+                            a,b = usage.get("prompt_tokens"),usage.get("completion_tokens")
+                            n = a+b if type(a) is int and type(b) is int else None
+                        if type(n) is int and n >= 0:
+                            tokens += n
+                            measured = True
+                runs_with_usage += measured
+            item.update(recorded_api_calls=calls, recorded_tokens=tokens,
+                        runs_with_token_usage=runs_with_usage, episode_context_runs=episode_runs,
+                        thread_context_runs=thread_runs)
+    return result
+
+
 if __name__ == "__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--db",default="moderator.db")
+    parser.add_argument("--basic",action="store_true")
     args=parser.parse_args()
     with sqlite3.connect(Path(args.db).resolve().as_uri()+"?mode=ro",uri=True) as conn:
-        print(json.dumps(report(conn),ensure_ascii=False,indent=2))
+        print(json.dumps(report(conn) if args.basic else detailed_report(conn),ensure_ascii=False,indent=2))
