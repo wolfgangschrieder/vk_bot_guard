@@ -281,7 +281,7 @@ class BotTests(unittest.TestCase):
     def test_marriage_proposal_requires_target_acceptance_and_appears_in_profile_and_pairs(self):
         self.grant_donut(1)
         self.grant_donut(2)
-        bot.handle_new_message(self.vk, self.conn, self.message('/свадьба + @id2', uid=1))
+        bot.handle_new_message(self.vk, self.conn, self.message('/свадьба @id2', uid=1))
         proposal = self.queued('send')[-1]['message']
         self.assertIn('предлагает', proposal)
         self.assertIn('/да @id1', proposal)
@@ -382,10 +382,10 @@ class BotTests(unittest.TestCase):
         db.create_marriage_proposal(self.conn, 3, 4, self.now, config.MARRIAGE_PROPOSAL_SECONDS)
         db.accept_marriage_proposal(self.conn, 3, 4, self.now + 1)
 
-        bot.handle_new_message(self.vk, self.conn, self.message('/развод + @id4', uid=1))
+        bot.handle_new_message(self.vk, self.conn, self.message('/развод @id4', uid=1))
         self.assertIsNotNone(db.get_marriage(self.conn, 1))
 
-        bot.handle_new_message(self.vk, self.conn, self.message('/развод + @id2', uid=1, mid=2))
+        bot.handle_new_message(self.vk, self.conn, self.message('/развод @id2', uid=1, mid=2))
         self.assertIsNone(db.get_marriage(self.conn, 1))
         self.assertIsNone(db.get_marriage(self.conn, 2))
         self.assertIn('больше не пара', self.queued('send')[-1]['message'])
@@ -394,7 +394,7 @@ class BotTests(unittest.TestCase):
         db.create_marriage_proposal(self.conn, 1, 2, self.now, config.MARRIAGE_PROPOSAL_SECONDS)
         db.accept_marriage_proposal(self.conn, 1, 2, self.now + 1)
 
-        bot.handle_new_message(self.vk, self.conn, self.message('/развод + @id2', uid=99))
+        bot.handle_new_message(self.vk, self.conn, self.message('/развод @id2', uid=99))
 
         self.assertIsNone(db.get_marriage(self.conn, 1))
         self.assertIsNone(db.get_marriage(self.conn, 2))
@@ -450,7 +450,7 @@ class BotTests(unittest.TestCase):
 
     def test_duel_closes_with_rep_loss_day_mute_and_temporary_title(self):
         bot.handle_new_message(self.vk, self.conn,
-                               self.message('/дуэль + @id2', uid=1, mid=1))
+                               self.message('/дуэль @id2', uid=1, mid=1))
         challenge = self.queued('send')[0]['message']
         self.assertIn('/принять', challenge)
         self.assertIn('командой /число 50', challenge)
@@ -489,7 +489,7 @@ class BotTests(unittest.TestCase):
         for expected in ('/дуэль @username', '/принять', '/число 42',
                          'до 5 вызовов', 'Шестой вызов удаляется молча'):
             self.assertIn(expected, payload['message'])
-        self.assertIn('/дуэль + @username', payload['message'])
+        self.assertNotIn('/дуэль + @username', payload['message'])
         self.assertIn('ничья', payload['message'].casefold())
 
     def test_challenge_notifies_when_target_already_played_today(self):
@@ -499,7 +499,7 @@ class BotTests(unittest.TestCase):
         ))
         bot.handle_new_message(
             self.vk, self.conn,
-            self.message('/дуэль + @id2', uid=1, mid=1),
+            self.message('/дуэль @id2', uid=1, mid=1),
         )
         sent = [item['message'] for item in self.queued('send')]
         self.assertEqual(len(sent), 1)
@@ -512,7 +512,7 @@ class BotTests(unittest.TestCase):
             target_id = attempt + 2
             bot.handle_new_message(
                 self.vk, self.conn,
-                self.message(f'/дуэль + @id{target_id}', uid=1, mid=attempt + 1),
+                self.message(f'/дуэль @id{target_id}', uid=1, mid=attempt + 1),
             )
             duel_id = self.conn.execute(
                 "SELECT MAX(duel_id) FROM chat_duels"
@@ -524,7 +524,7 @@ class BotTests(unittest.TestCase):
 
         sent_before = len(self.queued('send'))
         bot.handle_new_message(
-            self.vk, self.conn, self.message('/дуэль + @id20', uid=1, mid=6)
+            self.vk, self.conn, self.message('/дуэль @id20', uid=1, mid=6)
         )
         self.assertEqual(len(self.queued('send')), sent_before)
         deleted_ids = [item['params'].get('message_ids') for item in self.queued('delete')]
@@ -548,7 +548,7 @@ class BotTests(unittest.TestCase):
 
     def test_duel_tie_has_no_penalty_mute_or_temporary_status(self):
         bot.handle_new_message(self.vk, self.conn,
-                               self.message('/дуэль + @id2', uid=1, mid=1))
+                               self.message('/дуэль @id2', uid=1, mid=1))
         bot.handle_new_message(self.vk, self.conn,
                                self.message('/принять', uid=2, mid=2))
         with patch.object(bot.random, 'randint', return_value=50):
@@ -565,7 +565,7 @@ class BotTests(unittest.TestCase):
 
     def test_admin_loser_loses_reputation_but_is_not_muted_or_given_title(self):
         bot.handle_new_message(self.vk, self.conn,
-                               self.message('/дуэль + @id2', uid=99, mid=1))
+                               self.message('/дуэль @id2', uid=99, mid=1))
         bot.handle_new_message(self.vk, self.conn,
                                self.message('/принять', uid=2, mid=2))
         with patch.object(bot.random, 'randint', return_value=100):
@@ -654,11 +654,11 @@ class BotTests(unittest.TestCase):
         self.assertTrue(db.scheduler_event_claimed(self.conn, 'rules-post:2026-11-18'))
 
     def test_court_is_admin_only_and_opens_for_five_minutes(self):
-        bot.handle_new_message(self.vk, self.conn, self.message('/суд + @id2', uid=10))
+        bot.handle_new_message(self.vk, self.conn, self.message('/суд @id2', uid=10))
         self.assertEqual(self.queued('send'), [])
         self.assertEqual(len(self.queued('delete')), 1)
 
-        bot.handle_new_message(self.vk, self.conn, self.message('/суд + @id2', uid=99, mid=2))
+        bot.handle_new_message(self.vk, self.conn, self.message('/суд @id2', uid=99, mid=2))
         payload = self.queued('send')[0]
         self.assertIn('⚖️ СУД ЧАТА ОТКРЫТ', payload['message'])
         self.assertIn('На скамье подсудимых — [id2|Test User]', payload['message'])
@@ -672,7 +672,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(trial['expires_at'] - trial['started_at'], 300)
 
     def test_court_target_cannot_vote_and_tie_acquits(self):
-        bot.handle_new_message(self.vk, self.conn, self.message('/суд + @id2', uid=99))
+        bot.handle_new_message(self.vk, self.conn, self.message('/суд @id2', uid=99))
         start_sends = len(self.queued('send'))
         bot.handle_new_message(self.vk, self.conn, self.message('/виновен', uid=2, mid=2))
         bot.handle_new_message(self.vk, self.conn, self.message('/виновен', uid=3, mid=3))
@@ -692,7 +692,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.queued('mute'), [])
 
     def test_court_majority_guilty_queues_two_hour_mute_and_lists_voters(self):
-        bot.handle_new_message(self.vk, self.conn, self.message('/суд + @id2', uid=99))
+        bot.handle_new_message(self.vk, self.conn, self.message('/суд @id2', uid=99))
         bot.handle_new_message(self.vk, self.conn, self.message('/виновен', uid=3, mid=2))
         bot.handle_new_message(self.vk, self.conn, self.message('/виновен', uid=4, mid=3))
         bot.handle_new_message(self.vk, self.conn, self.message('/оправдан', uid=5, mid=4))
@@ -715,12 +715,12 @@ class BotTests(unittest.TestCase):
 
     def test_nomination_is_admin_only_and_winning_is_saved_in_profile(self):
         bot.handle_new_message(self.vk, self.conn,
-                               self.message('/номинация + @id2', uid=10))
+                               self.message('/номинация @id2', uid=10))
         self.assertEqual(self.queued('send'), [])
         self.assertEqual(len(self.queued('delete')), 1)
 
         bot.handle_new_message(self.vk, self.conn,
-                               self.message('/номинация + @id2', uid=99, mid=2))
+                               self.message('/номинация @id2', uid=99, mid=2))
         start = self.queued('send')[0]['message']
         self.assertIn('👑 Народная номинация', start)
         self.assertIn('Сейчас чат решает, достоин ли', start)
@@ -760,7 +760,7 @@ class BotTests(unittest.TestCase):
 
     def test_nomination_tie_does_not_award_profile_record(self):
         bot.handle_new_message(self.vk, self.conn,
-                               self.message('/номинация + @id2', uid=99))
+                               self.message('/номинация @id2', uid=99))
         bot.handle_new_message(self.vk, self.conn, self.message('/достоин', uid=3, mid=2))
         bot.handle_new_message(self.vk, self.conn, self.message('/мимо', uid=4, mid=3))
 
@@ -1169,7 +1169,7 @@ class BotTests(unittest.TestCase):
         self.assertIn('мут нарушителя на 10 часов', notice)
 
     def test_nonhero_without_rank_right_has_mute_command_deleted_silently(self):
-        bot.handle_new_message(self.vk, self.conn, self.message('/мут + @id2'))
+        bot.handle_new_message(self.vk, self.conn, self.message('/мут @id2'))
         self.assertEqual(self.queued('send'), [])
         self.assertEqual(len(self.queued('delete')), 1)
         self.assertEqual(self.queued('mute'), [])
@@ -1179,7 +1179,7 @@ class BotTests(unittest.TestCase):
             "INSERT INTO daily_user_stats(stat_date, user_id, messages) VALUES ('2025-01-01', 1, 10000)"
         )
         self.conn.commit()
-        bot.handle_new_message(self.vk, self.conn, self.message('/мут + @id2'))
+        bot.handle_new_message(self.vk, self.conn, self.message('/мут @id2'))
         mutes = self.queued('mute')
         self.assertEqual(len(mutes), 2)
         self.assertEqual([item['until'] - item['requested_at'] for item in mutes], [3600, 3600])
@@ -1188,7 +1188,7 @@ class BotTests(unittest.TestCase):
 
         bot.deliver_outbox(self.vk, self.conn, self.now)
         self.assertEqual(db.get_command_cooldown(self.conn, 1, 'rank_mute:Участник'), self.now)
-        bot.handle_new_message(self.vk, self.conn, self.message('/мут + @id3', mid=2))
+        bot.handle_new_message(self.vk, self.conn, self.message('/мут @id3', mid=2))
         self.assertEqual(len(self.queued('mute')), 2)
         self.assertTrue(any(
             'Вы уже использовали мут на этом ранге. Дождитесь повышения.' in item['message']
@@ -1221,12 +1221,12 @@ class BotTests(unittest.TestCase):
             "('2025-01-01', 1, 10000), ('2025-01-01', 2, 20000)"
         )
         self.conn.commit()
-        bot.handle_new_message(self.vk, self.conn, self.message('/мут + @id2'))
+        bot.handle_new_message(self.vk, self.conn, self.message('/мут @id2'))
         self.assertEqual(self.queued('mute'), [])
 
         today = datetime.fromtimestamp(self.now, config.CHAT_TZ).date()
         db.save_hero_title(self.conn, 'day', today.isoformat(), 3, 100)
-        bot.handle_new_message(self.vk, self.conn, self.message('/мут + @id3', mid=2))
+        bot.handle_new_message(self.vk, self.conn, self.message('/мут @id3', mid=2))
         self.assertEqual(self.queued('mute'), [])
         self.assertTrue(any('участника с более высоким рангом' in item['message']
                             for item in self.queued('send')))
@@ -1246,7 +1246,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.queued('send')[-1]['delay'], 120)
 
     def test_admin_ban_unban_and_list_commands(self):
-        bot.handle_new_message(self.vk, self.conn, self.message('/бан + @kenaya', uid=99))
+        bot.handle_new_message(self.vk, self.conn, self.message('/бан @kenaya', uid=99))
         self.assertTrue(db.is_chat_blacklisted(self.conn, 10))
         self.vk.messages.removeChatUser.assert_called_once_with(chat_id=2, user_id=10)
         self.assertIn('забанен и удалён из чата', self.queued('send')[-1]['message'])
@@ -1254,12 +1254,12 @@ class BotTests(unittest.TestCase):
         bot.handle_new_message(self.vk, self.conn, self.message('/баны', uid=99, mid=2))
         self.assertIn('@id10', self.queued('send')[-1]['message'])
 
-        bot.handle_new_message(self.vk, self.conn, self.message('/разбан + @kenaya', uid=99, mid=3))
+        bot.handle_new_message(self.vk, self.conn, self.message('/разбан @kenaya', uid=99, mid=3))
         self.assertFalse(db.is_chat_blacklisted(self.conn, 10))
         self.assertIn('@id10 разбанен', self.queued('send')[-1]['message'])
 
     def test_ban_commands_are_admin_only(self):
-        bot.handle_new_message(self.vk, self.conn, self.message('/бан + @kenaya', uid=1))
+        bot.handle_new_message(self.vk, self.conn, self.message('/бан @kenaya', uid=1))
         self.assertFalse(db.is_chat_blacklisted(self.conn, 10))
         self.vk.messages.removeChatUser.assert_not_called()
         self.assertIn('только администраторам', self.queued('send')[0]['message'])
