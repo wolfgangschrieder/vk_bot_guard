@@ -1,4 +1,5 @@
 """ASTRA's daily public newspaper. Separate from conversational quotas and memory."""
+import hashlib
 import json
 import logging
 import os
@@ -186,6 +187,35 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def quote_fingerprint(text):
+    """Deduplicate wording even if spacing, punctuation or case were changed."""
+    normalized = astra_memory.normalized_words(text) or " ".join(text.casefold().split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def daily_quote_keys(conn, peer_id):
+    return {row[0] for row in conn.execute(
+        "SELECT source_key FROM astra_daily_quotes WHERE peer_id=? AND source_key IS NOT NULL",
+        (peer_id,))}
+
+
+def newspaper_quote_keys(conn, peer_id):
+    """Check editorial drafts and delivered/ambiguous issues, including older issues."""
+    keys = set()
+    for row in conn.execute("""
+        SELECT i.draft,m.text FROM astra_news_issues i
+        LEFT JOIN astra_messages m ON m.id=i.quote_id AND m.peer_id=i.peer_id
+        WHERE i.peer_id=? AND i.quote_id IS NOT NULL
+          AND i.status IN ('ready','sending','published','uncertain')
+    """, (peer_id,)):
+        # Prefer the actually prepared quote over the current archive value.
+        match = re.search(r"(?m)^Цитата дня\n«([^\n]+)» — ", row[0] or "")
+        text = match.group(1) if match else row[1]
+        if text:
+            keys.add(quote_fingerprint(text))
+    return keys
+
+
 def _archive_rows(conn, peer_id, start, end):
     return conn.execute("""
         SELECT m.id,m.author_id,m.created_at,m.text,m.vk_message_id,m.cmid,
@@ -214,6 +244,7 @@ def collect(conn, issue, name_lookup):
             AND period_to<? ORDER BY period_to DESC LIMIT 7
         """, (peer, end)).fetchall()
         archived = astra_memory.period_statistics(conn, peer, start, end)
+        daily_keys = daily_quote_keys(conn, peer)
     names = {int(r["author_id"]): _name(r["name"]) for r in rows if _name(r["name"])}
     missing = list(dict.fromkeys(r["author_id"] for r in rows if r["author_id"] not in names))
     # Resolve public VK names in bounded batches, without guessing names.
@@ -255,7 +286,8 @@ def collect(conn, issue, name_lookup):
             "reply_to": reply_id, "text": article_text,
             "quote_ok": bool(known and raw == raw.strip() and 8 <= len(raw) <= MAX_QUOTE
                              and "\n" not in raw and row["forwards_json"] == "[]"
-                             and not transcript and _safe(raw)),
+                             and not transcript and _safe(raw)
+                             and quote_fingerprint(raw) not in daily_keys),
             "quote": raw,
         })
     stats = {
@@ -589,6 +621,10 @@ def generate_one(conn, issue, name_lookup, ai=model_json, now=None):
             if full_length > 2500 or (stats['active_day'] and full_length < 1500):
                 raise ValueError('editorial formatted length outside target')
         with db.atomic(conn):
+            if quote_id is not None:
+                selected = next(r["quote"] for r in final if r["id"] == quote_id)
+                if quote_fingerprint(selected) in daily_quote_keys(conn, issue["peer_id"]):
+                    raise ValueError("quote selected concurrently by daily rubric")
             conn.execute("""
                 UPDATE astra_news_issues SET status='ready',headline=?,draft=?,source_ids_json=?,
                     stats_json=?,quote_id=?,last_error='' WHERE id=? AND status='generating'

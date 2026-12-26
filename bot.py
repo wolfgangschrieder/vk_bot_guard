@@ -27,6 +27,7 @@ import astra_history
 import astra_ai
 import astra_stt
 import astra_news
+import astra_daily_quote
 import weekly_lottery
 
 logging.basicConfig(
@@ -3468,6 +3469,11 @@ def validate_deleted_messages(response, params):
 def execute_operation(vk, conn, row, now):
     payload = json.loads(row["payload"])
     if row["kind"] == "send":
+        if payload.get("astra_daily_quote_id"):
+            with db._lock:
+                if not astra_daily_quote.can_deliver(conn, payload["astra_daily_quote_id"],
+                                                     row["id"], payload["peer_id"], now, payload["message"]):
+                    raise DeliveryError("Цитата не разрешена к отправке или источник удалён", permanent=True)
         if payload.get("astra_news_id"):
             with db._lock:
                 if not astra_news.can_deliver(conn, payload["astra_news_id"], row["id"], payload["peer_id"]):
@@ -3499,6 +3505,9 @@ def execute_operation(vk, conn, row, now):
         response = vk.messages.send(**send_params)
         message_id, cmid = parse_sent_message(response, payload["peer_id"])
         with db.atomic(conn):
+            if payload.get("astra_daily_quote_id"):
+                astra_daily_quote.confirm_delivery(conn, payload["astra_daily_quote_id"], row["id"],
+                                                   payload["peer_id"], message_id, cmid, now)
             if payload.get("astra_news_id"):
                 astra_news.confirm_delivery(conn, payload["astra_news_id"], row["id"],
                                             payload["peer_id"], message_id, cmid, now)
@@ -3862,6 +3871,7 @@ def run_forever() -> None:
     ACTIVE_CONN = conn
 
     astra_news.recover(conn)
+    astra_daily_quote.recover(conn)
     interrupted = astra_ai.recover_interrupted_runs(conn)
     if interrupted:
         log.info("ASTRA: завершено прерванных запросов при запуске: %s", interrupted)
@@ -3922,6 +3932,9 @@ def run_forever() -> None:
     threading.Thread(target=astra_news.run_forever,
                      args=(conn, lambda ids: get_user_names(vk, ids)),
                      name="astra-news-editor", daemon=True).start()
+    threading.Thread(target=astra_daily_quote.run_forever,
+                     args=(conn, lambda ids: get_user_names(vk, ids)),
+                     name="astra-daily-quote", daemon=True).start()
 
     longpoll = None
     while True:
