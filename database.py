@@ -1342,8 +1342,10 @@ def get_manual_premium_until(conn: sqlite3.Connection, user_id: int) -> int:
     return int(row["manual_until"] or 0) if row else 0
 
 
-def grant_manual_premium_month(conn: sqlite3.Connection, user_id: int, now=None) -> int:
-    """Grant or extend one calendar month of admin-managed premium access."""
+def grant_manual_premium_month(conn: sqlite3.Connection, user_id: int, now=None, *, months: int = 1) -> int:
+    """Grant or extend calendar months of admin-managed premium access."""
+    if type(months) is not int or not 1 <= months <= 120:
+        raise ValueError("months must be an integer from 1 to 120")
     timestamp = int(time.time()) if now is None else int(now)
     user_id = int(user_id)
     with atomic(conn):
@@ -1354,7 +1356,7 @@ def grant_manual_premium_month(conn: sqlite3.Connection, user_id: int, now=None)
         current_until = int(row["manual_until"] or 0) if row else 0
         base = max(timestamp, current_until)
         local_base = datetime.fromtimestamp(base, config.CHAT_TZ)
-        month_index = local_base.year * 12 + local_base.month
+        month_index = local_base.year * 12 + local_base.month - 1 + months
         target_year, zero_based_month = divmod(month_index, 12)
         target_month = zero_based_month + 1
         target_day = min(local_base.day, calendar.monthrange(target_year, target_month)[1])

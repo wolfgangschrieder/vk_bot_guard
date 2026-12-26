@@ -2307,12 +2307,21 @@ def handle_manual_premium_command(vk, conn, from_id: int, text: str, now: int) -
     target_match = re.fullmatch(r"(?:([+-])\s+)?(.+)", argument)
     if not target_match:
         send_bot_message(
-            vk, "Формат: /подписка @username или /подписка - @username",
+            vk, "Формат: /подписка + [месяцы] @username или /подписка - @username",
             temporary=True,
         )
         return True
 
     action, target_text = target_match.groups()
+    months = 1
+    if action == "+":
+        duration_match = re.fullmatch(r"([+-]?\d+)\s+(.+)", target_text)
+        if duration_match:
+            raw_months, target_text = duration_match.groups()
+            if len(raw_months) > 4 or not 1 <= int(raw_months) <= 120:
+                send_bot_message(vk, "❗ Укажи срок от 1 до 120 месяцев.", temporary=True)
+                return True
+            months = int(raw_months)
     target_id = resolve_target_user_id(vk, target_text)
     if target_id <= 0:
         send_bot_message(
@@ -2343,19 +2352,20 @@ def handle_manual_premium_command(vk, conn, from_id: int, text: str, now: int) -
         return True
 
     previous_until = db.get_manual_premium_until(conn, target_id)
-    expires_at = db.grant_manual_premium_month(conn, target_id, now)
+    expires_at = db.grant_manual_premium_month(conn, target_id, now, months=months)
+    duration_label = f"{months} " + ("месяц" if months % 10 == 1 and months % 100 != 11 else "месяца" if 2 <= months % 10 <= 4 and not 12 <= months % 100 <= 14 else "месяцев")
     expires_label = datetime.fromtimestamp(expires_at, config.CHAT_TZ).strftime("%d.%m.%Y")
     if previous_until > now:
         announcement = (
             "🎁 Премиум-подписка продлена!\n\n"
-            f"Для {target} добавлен ещё один месяц премиум-доступа 💎\n"
+            f"Для {target} продлён премиум-доступ на {duration_label} 💎\n"
             f"Новый срок действия — {expires_label}.\n"
             "Спасибо, что ты с нами! ✨"
         )
     else:
         announcement = (
             "🎉 В чате новый премиум-участник!\n\n"
-            f"Администрация подарила {target} премиум-доступ на месяц 💎\n"
+            f"Администрация подарила {target} премиум-доступ на {duration_label} 💎\n"
             f"Статус действует до {expires_label}.\n"
             "Добро пожаловать в премиум-клуб! ✨"
         )
