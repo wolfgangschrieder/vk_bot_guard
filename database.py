@@ -10,6 +10,7 @@ from typing import Optional
 
 import config
 import astra_memory
+import astra_news
 
 _lock = threading.RLock()
 SCHEMA_VERSION = 23
@@ -51,6 +52,7 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
     try:
         _ensure_schema(conn, path if existed else None)
         astra_memory.ensure_schema(conn)
+        astra_news.ensure_schema(conn)
     except BaseException:
         conn.close()
         raise

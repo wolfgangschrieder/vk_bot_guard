@@ -13,6 +13,7 @@ from typing import Any
 import requests
 
 import astra_memory
+import astra_news
 import astra_cortex
 import astra_episodes
 import astra_dialogue
@@ -982,6 +983,10 @@ def _run_analysis(run_id: int, requested_by: int, command: dict[str, Any]) -> No
                 _resolve_context_names(conn, [dict(row) for row in missing_names], command.get("batch_lookup"))
                 directory = astra_memory.match_user_names(conn, peer_id, query)
         public_memory = astra_memory.recall_public_replies(conn, peer_id, query, int(time.time()))
+        if not light:
+            newspaper = astra_news.recall(conn, peer_id, query)
+            if newspaper:
+                public_memory = (public_memory + "\n\n" + newspaper).strip()
         # Characterization of ranked participants needs evidence per person,
         # not a generic archive sample or a bare statistical response.
         group_count = rank_request if not directory and not _parse_target(query) else None

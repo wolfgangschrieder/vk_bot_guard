@@ -25,6 +25,7 @@ import astra_personal_memory
 import astra_history
 import astra_ai
 import astra_stt
+import astra_news
 import weekly_lottery
 
 logging.basicConfig(
@@ -211,7 +212,10 @@ def delete_message(vk, message) -> int:
     else:
         log.error("Нельзя удалить сообщение без id/cmid: peer=%s", peer_id)
         return 0
-    return db.enqueue(ACTIVE_CONN, "delete", {"params": params, "peer_id": peer_id})
+    with db._lock:
+        if peer_id == config.CHAT_PEER_ID:
+            astra_news.withdraw_message(ACTIVE_CONN, peer_id, message_id, cmid)
+        return db.enqueue(ACTIVE_CONN, "delete", {"params": params, "peer_id": peer_id})
 
 def apply_mute(
     vk,
@@ -2491,6 +2495,7 @@ def announce_rank_achievement(vk, user_id: int, previous_total: int) -> None:
 
 
 def record_social_message(vk, conn, user_id: int, message, now: int) -> None:
+    astra_news.accept_message(conn, config.CHAT_PEER_ID, message, now)
     previous_total = db.get_total_message_count(conn, user_id)
     message_time = message_field(message, "date", now)
     db.record_message(
@@ -3096,6 +3101,11 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
         )
         return True
 
+    if astra_news.handle_command(
+        conn, from_id, stripped, now,
+        message_field(command_message, "peer_id", config.CHAT_PEER_ID),
+    ):
+        return True
     if astra_history.handle_command(conn, from_id, stripped, now):
         return True
     if astra_personal_memory.handle_command(conn, from_id, stripped, command_message):
@@ -3439,6 +3449,10 @@ def validate_deleted_messages(response, params):
 def execute_operation(vk, conn, row, now):
     payload = json.loads(row["payload"])
     if row["kind"] == "send":
+        if payload.get("astra_news_id"):
+            with db._lock:
+                if not astra_news.can_deliver(conn, payload["astra_news_id"], row["id"], payload["peer_id"]):
+                    raise DeliveryError("Выпуск не разрешён к отправке или источник удалён", permanent=True)
         if payload.get("depends_on"):
             with db._lock:
                 dependency = conn.execute("SELECT status FROM outbox WHERE id = ?", (payload["depends_on"],)).fetchone()
@@ -3466,6 +3480,9 @@ def execute_operation(vk, conn, row, now):
         response = vk.messages.send(**send_params)
         message_id, cmid = parse_sent_message(response, payload["peer_id"])
         with db.atomic(conn):
+            if payload.get("astra_news_id"):
+                astra_news.confirm_delivery(conn, payload["astra_news_id"], row["id"],
+                                            payload["peer_id"], message_id, cmid, now)
             if payload.get("astra_run_id") and int(payload["peer_id"]) == int(config.CHAT_PEER_ID):
                 astra_memory.record_public_reply(
                     conn, outbox_id=row["id"], run_id=payload["astra_run_id"],
@@ -3832,6 +3849,7 @@ def run_forever() -> None:
     conn = db.connect()
     ACTIVE_CONN = conn
 
+    astra_news.recover(conn)
     interrupted = astra_ai.recover_interrupted_runs(conn)
     if interrupted:
         log.info("ASTRA: завершено прерванных запросов при запуске: %s", interrupted)
@@ -3888,6 +3906,10 @@ def run_forever() -> None:
     threading.Thread(target=astra_ai.run_timeout_watchdog,
                      name="astra-timeout-watchdog", daemon=True).start()
 
+
+    threading.Thread(target=astra_news.run_forever,
+                     args=(conn, lambda ids: get_user_names(vk, ids)),
+                     name="astra-news-editor", daemon=True).start()
 
     longpoll = None
     while True:
