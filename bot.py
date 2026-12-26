@@ -3076,7 +3076,7 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
             "• На 8 часов — 500 ₽\n"
             "• На 24 часа — 1 000 ₽\n\n"
             "📢 РЕКЛАМА\n"
-            "• Закреп во всех чатах с оповещением @all на 24 часа — 500 ₽.\n\n"
+            "• Закреп во всех чатах с оповещением all на 24 часа — 500 ₽.\n\n"
             "💳 Для приобретения услуги обращайтесь к администрации сообщества.",
             peer_id=message_field(command_message, "peer_id", config.CHAT_PEER_ID),
             temporary=True,
