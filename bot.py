@@ -2355,6 +2355,8 @@ def handle_manual_premium_command(vk, conn, from_id: int, text: str, now: int) -
     expires_at = db.grant_manual_premium_month(conn, target_id, now, months=months)
     duration_label = f"{months} " + ("месяц" if months % 10 == 1 and months % 100 != 11 else "месяца" if 2 <= months % 10 <= 4 and not 12 <= months % 100 <= 14 else "месяцев")
     expires_label = datetime.fromtimestamp(expires_at, config.CHAT_TZ).strftime("%d.%m.%Y")
+    if months == 1:
+        duration_label = "месяц"
     if previous_until > now:
         announcement = (
             "🎁 Премиум-подписка продлена!\n\n"

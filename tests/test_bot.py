@@ -888,6 +888,25 @@ class BotTests(unittest.TestCase):
         profile = self.queued('send')[2]['message']
         self.assertIn('📅 Подписка до: ', profile)
 
+    def test_admin_can_grant_multiple_months_premium(self):
+        bot.handle_new_message(
+            self.vk, self.conn, self.message('/подписка + 2 @id2', uid=99, mid=1)
+        )
+        first = db.get_manual_premium_until(self.conn, 2)
+        self.assertIn('на 2 месяца', self.queued('send')[0]['message'])
+        self.assertGreater(first - self.now, 59 * 86400)
+        self.assertLess(first - self.now, 63 * 86400)
+        bot.handle_new_message(
+            self.vk, self.conn, self.message('/подписка + 2 @id2', uid=99, mid=2)
+        )
+        second = db.get_manual_premium_until(self.conn, 2)
+        self.assertGreater(second - first, 58 * 86400)
+        self.assertLess(second - first, 63 * 86400)
+        bot.handle_new_message(
+            self.vk, self.conn, self.message('/подписка + 0 @id2', uid=99, mid=3)
+        )
+        self.assertEqual(db.get_manual_premium_until(self.conn, 2), second)
+
     def test_non_admin_cannot_grant_premium(self):
         bot.handle_new_message(
             self.vk, self.conn, self.message('/подписка + @id2', uid=1)
