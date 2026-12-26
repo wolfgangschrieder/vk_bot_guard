@@ -694,6 +694,67 @@ def get_recent_context(conn, peer_id: int, limit: int = 100,
     return result
 
 
+def communication_examples(conn, peer_id: int, author_id: int,
+                           start_at: int, end_at: int, limit: int = 8) -> list[dict]:
+    """Bounded examples of one author's public communication across a period.
+
+    This is a transient sample, not a stored profile. Skip commands, empty
+    media and duplicate text. Prefer substantive text and voice transcripts.
+    """
+    limit = max(1, min(int(limit), 12))
+    filters = """
+        m.peer_id=? AND m.author_id=? AND m.created_at>=? AND m.created_at<?
+        AND (TRIM(m.text)='' OR substr(ltrim(m.text),1,1)!='/')
+        AND (TRIM(m.text)<>'' OR EXISTS (
+            SELECT 1 FROM astra_transcripts t
+            WHERE t.peer_id=m.peer_id AND t.message_identity=m.identity
+              AND t.status='done' AND TRIM(t.transcript)<>''
+        ))
+    """
+    peer, author = int(peer_id), int(author_id)
+    first, last = conn.execute(
+        f"SELECT MIN(m.created_at),MAX(m.created_at) FROM astra_messages m WHERE {filters}",
+        (peer, author, int(start_at), int(end_at)),
+    ).fetchone()
+    if first is None:
+        return []
+
+    # Split the actual span into three buckets rather than sending only the
+    # latest remarks (which may all belong to one topic).
+    span = last - first + 1
+    edges = sorted({first, first + span // 3, first + (2 * span) // 3, last + 1})
+    buckets = []
+    for lo, hi in zip(edges, edges[1:]):
+        rows = conn.execute(f"""
+            SELECT m.* FROM astra_messages m WHERE {filters}
+            ORDER BY m.created_at DESC,m.id DESC LIMIT 32
+        """, (peer, author, lo, hi)).fetchall()
+        enriched = _attach_transcripts(conn, rows)
+        # Prefer messages with actual content, but allow short reactions if
+        # that's all the author has written in this interval.
+        enriched.sort(key=lambda row: (
+            len((row["text"]+" "+row["transcripts"]).strip()) >= 12,
+            row["created_at"], row["id"]), reverse=True)
+        buckets.append(iter(enriched))
+
+    selected, seen = [], set()
+    while buckets and len(selected) < limit:
+        remaining = []
+        for bucket in buckets:
+            for row in bucket:
+                key = " ".join((row["text"]+" "+row["transcripts"]).casefold().split())[:600]
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                selected.append(row)
+                remaining.append(bucket)
+                break
+            if len(selected) >= limit:
+                break
+        buckets = remaining
+    return sorted(selected, key=lambda row: (row["created_at"],row["id"]))
+
+
 def build_context(conn, peer_id: int, query: str = "", limit: int = 80,
                   start_at: int | None = None, end_at: int | None = None,
                   author_id: int | None = None) -> list[dict]:
