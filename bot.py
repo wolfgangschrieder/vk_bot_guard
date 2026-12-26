@@ -2388,7 +2388,8 @@ def handle_menu_command(vk, conn, from_id: int, text: str, now: int) -> bool:
         "✨ /токсик + @username — добавить характеристику\n"
         "⭐ /rep @username — повысить репутацию\n"
         "⭐ /rep - @username — понизить репутацию\n"
-        "🦸 /мут @username — мут Героя или право ранга\n\n"
+        "🦸 /мут @username — мут Героя или право ранга\n"
+        "💎 /услуги — платные услуги\n\n"
         "Нажми «Руководство», чтобы открыть статью с правилами и командами.",
         keyboard=menu_keyboard(),
         temporary=True,
@@ -3066,6 +3067,22 @@ def handle_command(vk, conn, from_id: int, text: str, now: int,
         return handle_profile_command(vk, conn, from_id, "/profile", now, command_message)
     if not stripped.startswith("/"):
         return False
+
+    if stripped.casefold() == "/услуги":
+        send_bot_message(
+            vk,
+            "💎 ПЛАТНЫЕ УСЛУГИ\n\n"
+            "🔇 МУТ УЧАСТНИКА\n"
+            "• На 8 часов — 500 ₽\n"
+            "• На 24 часа — 1 000 ₽\n\n"
+            "📢 РЕКЛАМА\n"
+            "• Закреп во всех чатах с оповещением @all на 24 часа — 500 ₽.\n\n"
+            "💳 Для приобретения услуги обращайтесь к администрации сообщества.",
+            peer_id=message_field(command_message, "peer_id", config.CHAT_PEER_ID),
+            temporary=True,
+            delete_after_seconds=120,
+        )
+        return True
 
     if astra_history.handle_command(conn, from_id, stripped, now):
         return True
