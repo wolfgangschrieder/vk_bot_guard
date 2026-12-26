@@ -1611,7 +1611,7 @@ def handle_roulette_command(vk, conn, from_id: int, text: str, now: int,
         "проигрышный ящик. Игроки по очереди открывают ещё не выбранный ящик "
         "командой /число 1 (от 1 до 6). Безопасный ящик — ход соперника. "
         "Открывший проигрышный ящик проигрывает; другой побеждает.\n\n"
-        "Вызов: /рулетка @username; принять: /принять за 5 минут. "
+        "Вызов (Premium и админы): /рулетка @username; принять: /принять за 5 минут (все). "
         "На каждый ход 5 минут.\n\n"
         "Победа: +1 ⭐ (+2 ⭐ за победу над админом), поражение: −1 ⭐, "
         "звание «Неудачник» и мут 30 минут.\n\n"
@@ -1624,6 +1624,9 @@ def handle_roulette_command(vk, conn, from_id: int, text: str, now: int,
 
     challenge = re.fullmatch(r"/рулетка(?:\s*\+\s*|\s+)(.+)", stripped, re.IGNORECASE)
     if challenge:
+        if from_id not in config.ADMIN_IDS and not db.is_premium_user(conn, from_id, now):
+            send_bot_message(vk, "💎 Отправлять вызовы могут только администраторы и Premium-участники. Принимать вызовы могут все.", temporary=True, peer_id=peer_id)
+            return True
         target_id = resolve_target_user_id(vk, challenge.group(1))
         if target_id <= 0 or target_id == int(from_id):
             if command_message is not None:
@@ -1773,7 +1776,7 @@ def handle_duel_command(vk, conn, from_id: int, text: str, now: int,
             "🏆 Победитель получает +1 ⭐ репутации (+2 ⭐ за победу над админом).\n"
             "🥴 Проигравший теряет 1 ⭐. Обычный участник получает звание «Неудачник» "
             "и мут на 30 минут. Админ теряет репутацию, но не получает мут и звание.\n\n"
-            "📅 Обычный участник может отправить до 5 вызовов и начать одну дуэль "
+            "📅 Premium-участник может отправить до 5 вызовов и начать одну дуэль "
             "за московские сутки. Принимать чужие вызовы можно без ограничений. Админы не ограничены. Шестой вызов удаляется молча.",
             peer_id=peer_id,
         )
@@ -1781,6 +1784,9 @@ def handle_duel_command(vk, conn, from_id: int, text: str, now: int,
 
     challenge = re.fullmatch(r"/дуэль(?:\s*\+\s*|\s+)(.+)", stripped, re.IGNORECASE)
     if challenge:
+        if from_id not in config.ADMIN_IDS and not db.is_premium_user(conn, from_id, now):
+            send_bot_message(vk, "💎 Отправлять вызовы могут только администраторы и Premium-участники. Принимать вызовы могут все.", temporary=True, peer_id=peer_id)
+            return True
         target_id = resolve_target_user_id(vk, challenge.group(1))
         if target_id <= 0 or target_id == int(from_id):
             if command_message is not None:

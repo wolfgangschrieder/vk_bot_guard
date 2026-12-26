@@ -449,6 +449,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(len(self.queued('delete')), 2)
 
     def test_duel_closes_with_rep_loss_day_mute_and_temporary_title(self):
+        db.grant_manual_premium_month(self.conn, 1, self.now)
         bot.handle_new_message(self.vk, self.conn,
                                self.message('/дуэль @id2', uid=1, mid=1))
         challenge = self.queued('send')[0]['message']
@@ -482,6 +483,12 @@ class BotTests(unittest.TestCase):
                               if 'снято звание' in json.loads(row['payload'])['message'])
         self.assertEqual(delayed_status['next_attempt'], self.now + 1800)
 
+    def test_regular_users_cannot_initiate_games(self):
+        for mid, command in enumerate(('/дуэль @id2', '/рулетка @id2'), 1):
+            bot.handle_new_message(self.vk, self.conn, self.message(command, uid=1, mid=mid))
+            self.assertIn('Premium', self.queued('send')[-1]['message'])
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM chat_duels').fetchone()[0], 0)
+
     def test_duels_help_command_explains_rules_for_chat_users(self):
         bot.handle_new_message(self.vk, self.conn, self.message('/дуэли', uid=1))
         payload = self.queued('send')[0]
@@ -493,6 +500,7 @@ class BotTests(unittest.TestCase):
         self.assertIn('ничья', payload['message'].casefold())
 
     def test_challenge_notifies_when_target_already_played_today(self):
+        db.grant_manual_premium_month(self.conn, 1, self.now)
         day_key = datetime.fromtimestamp(self.now, config.CHAT_TZ).date().isoformat()
         self.assertTrue(db.try_consume_daily_command(
             self.conn, 1, 'duel_started', day_key, 1,
@@ -508,6 +516,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM chat_duels').fetchone()[0], 0)
 
     def test_fourth_daily_duel_invitation_is_deleted_without_reply(self):
+        db.grant_manual_premium_month(self.conn, 1, self.now)
         for attempt in range(5):
             target_id = attempt + 2
             bot.handle_new_message(
@@ -531,6 +540,7 @@ class BotTests(unittest.TestCase):
         self.assertIn('6', deleted_ids)
 
     def test_duel_rejects_a_number_already_chosen_by_the_opponent(self):
+        db.grant_manual_premium_month(self.conn, 1, self.now)
         bot.handle_new_message(self.vk, self.conn,
                                self.message('/дуэль @id2', uid=1, mid=1))
         bot.handle_new_message(self.vk, self.conn,
@@ -547,6 +557,7 @@ class BotTests(unittest.TestCase):
         self.assertEqual(db.get_chat_duel_record(self.conn, 2), (0, 1))
 
     def test_duel_tie_has_no_penalty_mute_or_temporary_status(self):
+        db.grant_manual_premium_month(self.conn, 1, self.now)
         bot.handle_new_message(self.vk, self.conn,
                                self.message('/дуэль @id2', uid=1, mid=1))
         bot.handle_new_message(self.vk, self.conn,
