@@ -162,17 +162,152 @@ class NewsTests(unittest.TestCase):
         self.assertEqual(news.recall(self.conn,self.peer,"выпуск 999"),"")
         self.assertTrue(self.sends()[-1]["temporary"])
 
-    def test_model_invalid_source_never_publishes_and_retry_bounded(self):
+    def test_invalid_optional_quote_is_omitted(self):
         self.add(1,self.start+10)
         def invalid(*args,**kwargs):
             result = self.editor(*args,**kwargs)
             result["quote_id"] = 9999
+            result["person"] = {"id": 9999, "reason": "Выдумка"}
+            result["chronicle"] = [{"text": "Выдуманный сюжет.", "ids": [9999]}]
+            return result
+        news.tick(self.conn,self.names,self.end,invalid)
+        self.assertEqual(self.issue()["status"],"sending")
+        self.assertIsNone(self.issue()["quote_id"])
+        self.assertNotIn("Выдумка",self.issue()["body"])
+        self.assertNotIn("Выдуманный сюжет",self.issue()["body"])
+        self.assertEqual(len(self.sends()),1)
+
+    def test_repair_uses_real_evidence_and_does_not_repeat_shortlist(self):
+        self.add(1,self.start+10)
+        calls=[]
+        def repair(conn,issue,prompt,data,**kw):
+            calls.append(prompt)
+            result=self.editor(conn,issue,prompt,data,**kw)
+            if len(calls)==1:
+                result["main_event"]["ids"]=[9999]
+                result["main_event"]["text"]="Неподтверждённое событие."
+            return result
+        news.tick(self.conn,self.names,self.end,repair)
+        self.assertEqual(len(calls),2)
+        self.assertIn("render:evidence_invalid",calls[1])
+        self.assertEqual(self.issue()["status"],"sending")
+        self.assertNotIn("Неподтверждённое",self.issue()["body"])
+
+    def test_invalid_core_uses_only_truthful_fallback_after_bounded_attempts(self):
+        self.add(1,self.start+10)
+        def invalid(*args,**kwargs):
+            result=self.editor(*args,**kwargs)
+            result["main_event"]={"text":"Неподтверждённое событие.", "ids":[9999]}
             return result
         for offset in (0,61,182,400):
             news.tick(self.conn,self.names,self.end+offset,invalid)
+        issue=self.issue()
+        self.assertEqual(issue["status"],"sending")
+        self.assertEqual(issue["attempts"],3)
+        self.assertEqual(issue["last_error"],"render_repair:evidence_invalid")
+        self.assertTrue(json.loads(issue["stats_json"])["fallback"])
+        self.assertEqual(len(self.sends()),1)
+        self.assertNotIn("Неподтверждённое событие",issue["body"])
+        self.assertIn("не удалось завершить авторский анализ",issue["body"])
+        self.assertIn("Сообщений, принятых редакцией: 1.",issue["body"])
+        self.assertEqual(json.loads(issue["source_ids_json"]),[])
+        bot.deliver_outbox(self.vk,self.conn,self.end+400)
+        self.assertEqual(self.issue()["status"],"published")
+
+    def test_failed_legacy_issue_reopens_today_only_and_keeps_cost(self):
+        self.add(1,self.start+10)
+        news.request_issue(self.conn,self.peer,self.end,publish=True)
+        with db.atomic(self.conn):
+            self.conn.execute("""UPDATE astra_news_issues SET version='astra-news-1.0',
+                status='failed',last_error='ValueError',attempts=3,api_calls=3,tokens=29550""")
+        news.recover(self.conn,self.end+3*3600)
+        issue=self.issue()
+        self.assertEqual(issue["status"],"queued")
+        self.assertEqual(issue["version"],news.VERSION)
+        self.assertEqual(issue["api_calls"],3)
+        self.assertEqual(issue["tokens"],29550)
+        self.assertEqual(issue["attempts"],0)
+        news.tick(self.conn,self.names,self.end+3*3600,self.editor)
+        self.assertEqual(self.issue()["status"],"sending")
+        bot.deliver_outbox(self.vk,self.conn,self.end+3*3600)
+        news.recover(self.conn,self.end+3*3600+2)
+        self.assertEqual(self.issue()["status"],"published")
+        self.assertEqual(len(self.sends()),1)
+
+    def test_legacy_recovery_never_reopens_a_potentially_delivered_issue(self):
+        self.add(1,self.start+10)
+        news.request_issue(self.conn,self.peer,self.end,publish=True)
+        with db.atomic(self.conn):
+            self.conn.execute("""UPDATE astra_news_issues SET version='astra-news-1.0',
+                status='failed',last_error='ValueError',attempts=3,api_calls=3,outbox_id=99""")
+        news.recover(self.conn,self.end+1)
         self.assertEqual(self.issue()["status"],"failed")
-        self.assertEqual(self.issue()["attempts"],3)
-        self.assertEqual(self.sends(),[])
+
+    def test_short_valid_issue_on_active_day_not_cancelled(self):
+        for i in range(22):
+            self.add(i+1,self.start+i+1)
+        news.tick(self.conn,self.names,self.end,self.editor)
+        self.assertEqual(self.issue()["status"],"sending")
+        self.assertLess(len(self.issue()["body"]),1500)
+        self.assertTrue(json.loads(self.issue()["stats_json"])["active_day"])
+
+    def test_long_draft_is_compacted_without_altering_quote(self):
+        self.add(1,self.start+10,"Подлинная фраза о встрече.")
+        def long_result(conn,issue,prompt,data,**kw):
+            result=self.editor(conn,issue,prompt,data,**kw)
+            result["main_event"]["text"]="Длинное описание встречи. "*70
+            result["column"]["text"]="Разговор бывает неожиданным. "*40
+            result["chronicle"]=[{"text":"Участники обсудили планы. "*30,"ids":[1]}]*3
+            return result
+        news.tick(self.conn,self.names,self.end,long_result)
+        self.assertEqual(self.issue()["status"],"sending")
+        self.assertLessEqual(len(self.issue()["body"]),2500)
+        self.assertIn("«Подлинная фраза о встрече.»",self.issue()["body"])
+
+    def test_parser_accepts_json_fence_and_rejects_non_object(self):
+        self.assertEqual(news.parse_editor_json('```json\n{"ids":[1]}\n```'), {"ids":[1]})
+        with self.assertRaisesRegex(news.EditorialError,"json_not_object"):
+            news.parse_editor_json("[1]")
+        with self.assertRaisesRegex(news.EditorialError,"json_invalid"):
+            news.parse_editor_json("broken response")
+
+    def test_invalid_shortlist_falls_back_to_real_candidates(self):
+        rows=[{"id":i+1,"author":1,"name":"Автор","at":"10:00","time":self.start+i*72,
+               "reply_to":None,"text":"Длинное сообщение "*27,"quote_ok":False,"quote":""} for i in range(1200)]
+        stats={}
+        calls=[]
+        def pick(conn,issue,prompt,data,**kw):
+            calls.append(data["messages"])
+            if len(calls)==1:
+                return {"ids":["bad",9999999]}
+            return {"ids":[str(data["messages"][0]["id"]),9999999]}
+        final=news.select_material(self.conn,{"period_from":self.start},rows,stats,pick)
+        self.assertEqual(len(calls),6)
+        self.assertEqual(stats["shortlist_local_blocks"],1)
+        self.assertEqual({(r["time"]-self.start)//14400 for r in final},set(range(6)))
+        self.assertTrue(all(1<=r["id"]<=1200 for r in final))
+
+    def test_only_final_editor_call_when_api_budget_nearly_exhausted(self):
+        issue=news.request_issue(self.conn,self.peer,self.end,publish=True)
+        with db.atomic(self.conn):
+            self.conn.execute("UPDATE astra_news_issues SET api_calls=?", (news.MAX_CALLS-1,))
+        rows=[{"id":i+1,"author":1,"name":"Автор","at":"10:00","time":self.start+i*72,
+               "reply_to":None,"text":"Длинное сообщение "*27,"quote_ok":False,"quote":""} for i in range(1200)]
+        stats={}
+        shortlist=MagicMock(side_effect=AssertionError("must reserve the final call"))
+        final=news.select_material(self.conn,issue,rows,stats,shortlist)
+        shortlist.assert_not_called()
+        self.assertEqual(stats["shortlist_local_blocks"],6)
+        self.assertTrue(final)
+        self.assertEqual({(r["time"]-self.start)//14400 for r in final},set(range(6)))
+
+    def test_legacy_recovery_does_not_publish_yesterdays_issue(self):
+        news.request_issue(self.conn,self.peer,self.end-86400,publish=True)
+        with db.atomic(self.conn):
+            self.conn.execute("""UPDATE astra_news_issues SET version='astra-news-1.0',
+                status='failed',last_error='ValueError',attempts=3,api_calls=3""")
+        news.recover(self.conn,self.end+1)
+        self.assertEqual(self.issue()["status"],"failed")
 
     def test_restart_generating_and_api_budget(self):
         issue = news.request_issue(self.conn,self.peer,self.end,publish=True)

@@ -15,7 +15,7 @@ import astra_memory
 
 log = logging.getLogger(__name__)
 TZ = ZoneInfo("Europe/Moscow")
-VERSION = "astra-news-1.0"
+VERSION = "astra-news-1.1"
 HOUR = 10
 CATCHUP_SECONDS = 2 * 3600
 MAX_ATTEMPTS = 3
@@ -325,6 +325,53 @@ def _sample(rows, budget):
     return []
 
 
+class EditorialError(ValueError):
+    """Fixed diagnostic codes, never raw model output or private archive text."""
+
+
+def parse_editor_json(output):
+    if not isinstance(output, str):
+        raise EditorialError("json_content_missing")
+    output = output.strip()
+    # Some models wrap an otherwise valid object in a Markdown fence.
+    fenced = re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", output, re.IGNORECASE)
+    if fenced:
+        output = fenced.group(1)
+    try:
+        decoded = json.loads(output)
+    except ValueError as exc:
+        raise EditorialError("json_invalid") from exc
+    if not isinstance(decoded, dict):
+        raise EditorialError("json_not_object")
+    return decoded
+
+
+def _source_id(value):
+    # JSON sometimes emits an integer identifier as a string.
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value):
+        return int(value)
+    return None
+
+
+def _budget_left(conn, issue):
+    if "id" not in issue.keys():  # standalone tests of local candidate selection
+        return MAX_CALLS
+    import database as db
+    with db._lock:
+        row = conn.execute("SELECT api_calls FROM astra_news_issues WHERE id=?", (issue["id"],)).fetchone()
+        return max(0, MAX_CALLS - row[0]) if row else 0
+
+
+def _diagnostic(stage, exc):
+    if isinstance(exc, EditorialError):
+        return stage + ":" + str(exc)
+    if isinstance(exc, json.JSONDecodeError):
+        return stage + ":json_invalid"
+    return stage + ":" + type(exc).__name__
+
+
 def model_json(conn, issue, prompt, data, *, shortlist=False):
     import database as db
     key = os.getenv("DEEPSEEK_API_KEY", "").strip()
@@ -337,7 +384,7 @@ def model_json(conn, issue, prompt, data, *, shortlist=False):
             WHERE id=? AND status='generating' AND api_calls<?
         """, (issue["id"], MAX_CALLS)).rowcount
     if not changed:
-        raise RuntimeError("editorial API call budget exhausted")
+        raise EditorialError("api_budget_exhausted")
     result = requests.post(
         "https://api.deepseek.com/chat/completions",
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -346,7 +393,7 @@ def model_json(conn, issue, prompt, data, *, shortlist=False):
                            {"role": "user", "content": _json(data)}],
               "response_format": {"type": "json_object"},
               "temperature": 0.25 if shortlist else 0.8,
-              "max_tokens": 400 if shortlist else 2300, "stream": False,
+              "max_tokens": 800 if shortlist else 3000, "stream": False,
               "thinking": {"type": "disabled"}},
         timeout=(10, 55),
     )
@@ -356,11 +403,17 @@ def model_json(conn, issue, prompt, data, *, shortlist=False):
     with db.atomic(conn):
         conn.execute("UPDATE astra_news_issues SET tokens=tokens+? WHERE id=?",
                      (max(0, int(usage.get("total_tokens", 0) or 0)), issue["id"]))
-    output = payload["choices"][0]["message"]["content"]
-    parsed = json.loads(output)
-    if not isinstance(parsed, dict):
-        raise ValueError("editorial JSON must be an object")
-    return parsed
+    try:
+        output = payload["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise EditorialError("api_response_missing_content") from exc
+    return parse_editor_json(output)
+
+
+def _even_rows(rows, count):
+    if len(rows) <= count:
+        return rows
+    return [rows[round(i * (len(rows)-1) / max(1, count-1))] for i in range(count)]
 
 
 def select_material(conn, issue, rows, stats, ai):
@@ -370,6 +423,8 @@ def select_material(conn, issue, rows, stats, ai):
         return rows
     by_id = {r["id"]: i for i, r in enumerate(rows)}
     reviewed, chosen = set(), set()
+    shortlist_degraded = 0
+    use_local = False
     # Six complete four-hour blocks, rather than the last N messages of a day.
     for block in range(6):
         start = issue["period_from"] + block * 4 * 3600
@@ -377,11 +432,33 @@ def select_material(conn, issue, rows, stats, ai):
         if not batch:
             continue
         valid = {r["id"] for r in batch}
-        reviewed.update(valid)
-        selection = ai(conn, issue, SHORTLIST, {"messages": _payload(batch)}, shortlist=True)
-        ids = selection.get("ids")
-        if not isinstance(ids, list) or len(ids) > 18 or any(type(i) is not int or i not in valid for i in ids):
-            raise ValueError("invalid shortlist source references")
+        ids = []
+        # Always reserve an API call for the final editor. A broken shortlist
+        # must not discard the entire day or force the same six calls again.
+        if not use_local and _budget_left(conn, issue) > 1:
+            try:
+                selection = ai(conn, issue, SHORTLIST, {"messages": _payload(batch)}, shortlist=True)
+                reviewed.update(valid)
+                values = selection.get("ids") if isinstance(selection, dict) else None
+                if isinstance(values, list):
+                    ids = list(dict.fromkeys(mid for value in values[:72]
+                                             if (mid := _source_id(value)) in valid))[:18]
+                if not isinstance(values, list) or (values and not ids):
+                    raise EditorialError("shortlist_invalid_ids")
+            except (ValueError, TypeError, KeyError) as exc:
+                log.warning("ASTRA NEWS: shortlist block=%s %s; local selection", block,
+                            _diagnostic("shortlist", exc))
+                shortlist_degraded += 1
+                ids = [r["id"] for r in _even_rows(batch, 12)]
+            except requests.RequestException as exc:
+                log.warning("ASTRA NEWS: shortlist block=%s %s; local selection", block,
+                            _diagnostic("shortlist", exc))
+                shortlist_degraded += 1
+                use_local = True
+                ids = [r["id"] for r in _even_rows(batch, 12)]
+        else:
+            shortlist_degraded += 1
+            ids = [r["id"] for r in _even_rows(batch, 12)]
         for mid in ids:
             pos = by_id[mid]
             for i in range(max(0,pos-1), min(len(rows),pos+2)):
@@ -392,7 +469,52 @@ def select_material(conn, issue, rows, stats, ai):
     final = _sample(candidates or rows, MAX_INPUT)
     stats["reviewed_messages"] = len(reviewed | {r["id"] for r in final})
     stats["editor_messages"] = len(final)
+    stats["shortlist_local_blocks"] = shortlist_degraded
     return final
+
+
+def normalize_draft(result, rows):
+    if not isinstance(result, dict):
+        raise EditorialError("editor_not_object")
+    by_id = {r["id"]: r for r in rows}
+    result = dict(result)
+
+    def normalize_section(obj):
+        if not isinstance(obj, dict) or not isinstance(obj.get("ids"), list):
+            return obj
+        return dict(obj, ids=list(dict.fromkeys(_source_id(i) for i in obj["ids"])))
+
+    for field in ("main_event", "column"):
+        result[field] = normalize_section(result.get(field))
+    chronicles = result.get("chronicle")
+    result["chronicle"] = [
+        item for obj in (chronicles[:3] if isinstance(chronicles, list) else [])
+        if isinstance((item := normalize_section(obj)), dict) and item.get("ids")
+        and len(item["ids"]) <= 20 and all(i in by_id for i in item["ids"])
+        and isinstance(item.get("text"), str) and _safe(item["text"].strip())
+        and not STATS_CLAIM.search(item["text"])
+    ]
+    person = result.get("person")
+    mid = _source_id(person.get("id")) if isinstance(person, dict) else None
+    reason = person.get("reason") if isinstance(person, dict) else None
+    result["person"] = (dict(person, id=mid) if mid in by_id and by_id[mid]["name"]
+                        and isinstance(reason, str) and _safe(reason.strip())
+                        and not STATS_CLAIM.search(reason) else None)
+    qid = _source_id(result.get("quote_id"))
+    result["quote_id"] = qid if qid in by_id and by_id[qid]["quote_ok"] and _safe(by_id[qid]["quote"]) else None
+    return result
+
+
+def _shorten(text, limit):
+    if len(text) <= limit:
+        return text
+    prefix = text[:limit-1]
+    sentences = list(re.finditer(r"[.!?…][»”]?(?=\s|$)", prefix))
+    if sentences and sentences[-1].end() >= limit * 0.55:
+        return prefix[:sentences[-1].end()].rstrip()
+    # Explicit ellipsis preserves the fact that the model's paragraph was shortened.
+    head, sep, _ = prefix.rpartition(" ")
+    return (head if sep and len(head) >= limit // 2 else prefix).rstrip(" ,;:") + "…"
 
 
 def render(result, rows, stats, old_titles):
@@ -401,41 +523,40 @@ def render(result, rows, stats, old_titles):
 
     def clean(value, maxlen):
         if not isinstance(value, str):
-            raise ValueError("editorial text missing")
+            raise EditorialError("text_missing")
         value = value.strip()
-        if not value or len(value) > maxlen or not _safe(value) or STATS_CLAIM.search(value):
-            raise ValueError("editorial text invalid")
-        return value
+        if not value or not _safe(value) or STATS_CLAIM.search(value):
+            raise EditorialError("text_unsafe_or_empty")
+        return _shorten(value, maxlen)
 
     def section(obj, maxlen, required=True):
         if not isinstance(obj, dict):
-            raise ValueError("editorial section missing")
+            raise EditorialError("section_missing")
         ids = obj.get("ids")
         if (not isinstance(ids, list) or len(ids)>20 or (required and not ids)
                 or any(type(i) is not int or i not in by_id for i in ids)):
-            raise ValueError("editorial evidence invalid")
+            raise EditorialError("evidence_invalid")
         refs.update(ids)
         return clean(obj.get("text"), maxlen)
 
     title = clean(result.get("headline"), 110)
     if title.casefold() in {t.casefold() for t in old_titles}:
-        raise ValueError("headline repeats earlier issue")
-    busy = bool(result.get('main_event', {}).get('ids')) and len(rows) >= 20
+        raise EditorialError("headline_repeated")
     main_obj = result.get("main_event")
     main = section(main_obj, 620, required=False)
     if not main_obj["ids"]:
         main = "Редакция не выделяет единого главного события за этот период."
     chronicle = result.get("chronicle")
     if not isinstance(chronicle, list) or len(chronicle)>3:
-        raise ValueError("chronicle invalid")
+        raise EditorialError("chronicle_invalid")
     bullets = [section(item, 400) for item in chronicle]
     person = result.get("person")
     if person is not None:
         if not isinstance(person, dict) or type(person.get("id")) is not int:
-            raise ValueError("person source invalid")
+            raise EditorialError("person_source_invalid")
         source = by_id.get(person["id"])
         if not source or not source["name"]:
-            raise ValueError("person has no verified name")
+            raise EditorialError("person_name_missing")
         refs.add(source["id"])
         person_text = source["name"] + " — " + clean(person.get("reason"), 290)
     else:
@@ -444,27 +565,40 @@ def render(result, rows, stats, old_titles):
     if quote_id is not None:
         quote = by_id.get(quote_id) if type(quote_id) is int else None
         if not quote or not quote["quote_ok"] or not _safe(quote["quote"]):
-            raise ValueError("quote source invalid")
+            raise EditorialError("quote_source_invalid")
         refs.add(quote_id)
         quote_text = f'«{quote["quote"]}» — {quote["name"]}'
     else:
         quote_text = "Подходящей фразы для публикации сегодня не выбрано."
     column = section(result.get("column"), 800, required=bool(refs))
     question = clean(result.get("question"), 200)
-    body = "\n\n".join([
-        title, "Главное событие\n" + main,
-        "Хроника сообщества\n" + ("\n".join("• "+b for b in bullets) if bullets else "Отдельных сюжетов редакция не выделяет."),
-        "Персона дня\n" + person_text,
-        "Цитата дня\n" + quote_text,
-        "Колонка главного редактора\n" + column,
-        "Вопрос дня\n" + question,
-        "ASTRA, главный редактор.",
-    ])
+    def assembled():
+        return "\n\n".join([
+            title, "Главное событие\n" + main,
+            "Хроника сообщества\n" + ("\n".join("• "+b for b in bullets) if bullets else "Отдельных сюжетов редакция не выделяет."),
+            "Персона дня\n" + person_text,
+            "Цитата дня\n" + quote_text,
+            "Колонка главного редактора\n" + column,
+            "Вопрос дня\n" + question,
+            "ASTRA, главный редактор.",
+        ])
+    body = assembled()
+    # The target length is editorial guidance, not a reason to discard a
+    # valid issue. Compress prose only; never alter a verbatim quotation.
+    if len(body) > 2370:
+        main = _shorten(main, 430)
+        column = _shorten(column, 420)
+        bullets = [_shorten(b, 180) for b in bullets]
+        question = _shorten(question, 130)
+        body = assembled()
+    while len(body) > 2370 and bullets:
+        bullets.pop()
+        body = assembled()
     if not _safe(body):
-        raise ValueError("unsafe public editorial content")
+        raise EditorialError("body_unsafe")
     # Header + disclosure have reserved space; validate complete issue later.
-    if len(body) > 2370 or (busy and len(body)<1400):
-        raise ValueError("editorial length outside target")
+    if len(body) > 2370:
+        raise EditorialError("body_too_long")
     return title, body, sorted(refs), quote_id
 
 
@@ -501,9 +635,9 @@ def request_issue(conn, peer, now, *, publish=False, preview_admin=None):
         if existing is None:
             conn.execute("""
             INSERT INTO astra_news_issues
-            (peer_id,period_from,period_to,publish_requested,preview_admin,created_at,next_attempt)
-            VALUES (?,?,?,?,?,?,?)
-        """, (peer,start,end,int(publish),preview_admin,now,now))
+            (peer_id,period_from,period_to,publish_requested,preview_admin,created_at,next_attempt,version)
+            VALUES (?,?,?,?,?,?,?,?)
+        """, (peer,start,end,int(publish),preview_admin,now,now,VERSION))
         if publish:
             conn.execute("UPDATE astra_news_issues SET publish_requested=1 WHERE peer_id=? AND period_to=? AND publish_requested=0",
                          (peer,end))
@@ -533,6 +667,21 @@ def recover(conn, now=None):
                 THEN 'failed' ELSE 'queued' END, next_attempt=?, last_error='Перезапуск редакции'
             WHERE status='generating'
         """, (MAX_ATTEMPTS, MAX_CALLS, now))
+        # One-time recovery of today's failed legacy generation after upgrade.
+        # Never reopen an issue that might already have reached VK; keep cumulative
+        # API calls and tokens so the original daily cost cap still holds.
+        if enabled():
+            _, end = period(now)
+            reopened = conn.execute("""
+                UPDATE astra_news_issues
+                SET status='queued', attempts=0, next_attempt=?, version=?,
+                    last_error='Повтор после обновления редакции'
+                WHERE peer_id=? AND period_to=? AND version='astra-news-1.0'
+                  AND status='failed' AND last_error='ValueError' AND publish_requested=1
+                  AND number IS NULL AND outbox_id IS NULL AND api_calls<?
+            """, (now,VERSION,config.CHAT_PEER_ID,end,MAX_CALLS)).rowcount
+            if reopened:
+                log.info("ASTRA NEWS: reopened %s failed legacy issue(s)", reopened)
         _reconcile(conn, config.CHAT_PEER_ID)
 
 
@@ -569,7 +718,7 @@ def queue_ready(conn, issue_id):
         number = conn.execute("SELECT COALESCE(MAX(number),0)+1 FROM astra_news_issues WHERE peer_id=?",
                               (issue["peer_id"],)).fetchone()[0]
         body = format_issue(issue, number)
-        if len(body)>2500 or (json.loads(issue['stats_json']).get('active_day') and len(body)<1500):
+        if len(body)>2500:
             conn.execute("UPDATE astra_news_issues SET status='failed',last_error='Выпуск слишком длинный' WHERE id=?",
                          (issue_id,))
             return False
@@ -593,8 +742,52 @@ def confirm_delivery(conn, issue_id, outbox_id, peer_id, message_id, cmid, now):
     """, (now,message_id or None,cmid or None,issue_id,outbox_id,peer_id))
 
 
+def _fallback_issue(issue, stats, reason):
+    """Honest, source-independent factual report when editorial generation fails."""
+    title = f"Редакционная сводка: {date_label(issue['period_to'])}"
+    stats["fallback"] = True
+    stats["fallback_reason"] = reason
+    body = (
+        title + "\n\n"
+        "Сегодня редакции не удалось завершить авторский анализ. "
+        "Публикуем только проверенную сводку без домыслов.\n\n"
+        f"Сообщений в архиве: {stats['archived_messages']}.\n"
+        f"Сообщений, принятых редакцией: {stats['accepted_messages']}.\n"
+        f"Участников, чьи сообщения приняты: {stats['accepted_participants']}.\n"
+        f"Сообщений, доступных для разбора: {stats['usable_messages']}.\n\n"
+        "Вопрос дня\nКакой момент прошедших суток запомнился вам больше всего?\n\n"
+        "ASTRA, главный редактор."
+    )
+    return title, body, [], None
+
+
+def _save_draft(conn, issue, title, body, refs, quote_id, stats, diagnostic=""):
+    import database as db
+    with db.atomic(conn):
+        # The independent evening quote can be reserved while the AI is working.
+        # Remove the duplicate quote section instead of cancelling the newspaper.
+        if quote_id is not None:
+            row = conn.execute("SELECT text FROM astra_messages WHERE id=? AND peer_id=?",
+                               (quote_id, issue["peer_id"])).fetchone()
+            if row and quote_fingerprint(row[0]) in daily_quote_keys(conn, issue["peer_id"]):
+                body = re.sub(r"(?m)(^Цитата дня\n)[^\n]+",
+                              r"\1Подходящей неповторяющейся фразы сегодня не выбрано.", body, count=1)
+                quote_id = None
+        conn.execute("""
+            UPDATE astra_news_issues SET status='ready',headline=?,draft=?,source_ids_json=?,
+                stats_json=?,quote_id=?,last_error=? WHERE id=? AND status='generating'
+        """, (title, body, _json(refs), _json(stats), quote_id, diagnostic, issue["id"]))
+        current = _get(conn, issue["id"])
+        if current["preview_admin"] in config.ADMIN_IDS and _valid_sources(conn, current):
+            _enqueue_send(conn, current["preview_admin"], format_issue(current), private_admin=True)
+            conn.execute("UPDATE astra_news_issues SET preview_admin=NULL WHERE id=?", (issue["id"],))
+    queue_ready(conn, issue["id"])
+
+
 def generate_one(conn, issue, name_lookup, ai=model_json, now=None):
     import database as db
+    stage = "collect"
+    stats = None
     try:
         rows, stats, old = collect(conn, issue, name_lookup)
         if not rows:
@@ -604,47 +797,69 @@ def generate_one(conn, issue, name_lookup, ai=model_json, now=None):
                 title = "День без заголовков"
                 if title in old:
                     title = f"Тихие сутки: {date_label(issue['period_to'])}"
-            body = (title + "\n\nГлавное событие\n" 
+            body = (title + "\n\nГлавное событие\n"
                     "У редакции нет подходящего публичного материала за этот период. "
                     "Придумывать события ради номера не будем.\n\n"
                     "Вопрос дня\nО чём сегодня хочется поговорить?\n\nASTRA, главный редактор.")
             refs, quote_id = [], None
         else:
+            stage = "shortlist"
             final = select_material(conn, issue, rows, stats, ai)
-            result = ai(conn, issue, EDITOR, {"messages": _payload(final),
-                        "previous_headlines": old, "period": [_stamp(issue["period_from"]),_stamp(issue["period_to"])],
-                        "coverage": stats})
-            stats['active_day'] = len(final) >= 20 and bool(result.get('main_event', {}).get('ids'))
-            title, body, refs, quote_id = render(result, final, stats, old)
-            full_length = len(format_issue({"period_from": issue["period_from"],
-                "period_to": issue["period_to"], "draft": body, "stats_json": _json(stats)}, 1))
-            if full_length > 2500 or (stats['active_day'] and full_length < 1500):
-                raise ValueError('editorial formatted length outside target')
-        with db.atomic(conn):
-            if quote_id is not None:
-                selected = next(r["quote"] for r in final if r["id"] == quote_id)
-                if quote_fingerprint(selected) in daily_quote_keys(conn, issue["peer_id"]):
-                    raise ValueError("quote selected concurrently by daily rubric")
-            conn.execute("""
-                UPDATE astra_news_issues SET status='ready',headline=?,draft=?,source_ids_json=?,
-                    stats_json=?,quote_id=?,last_error='' WHERE id=? AND status='generating'
-            """, (title,body,_json(refs),_json(stats),quote_id,issue["id"]))
-            current = _get(conn, issue["id"])
-            if current["preview_admin"] in config.ADMIN_IDS and _valid_sources(conn, current):
-                _enqueue_send(conn, current["preview_admin"], format_issue(current), private_admin=True)
-                conn.execute("UPDATE astra_news_issues SET preview_admin=NULL WHERE id=?", (issue["id"],))
-        queue_ready(conn, issue["id"])
+            data = {"messages": _payload(final),
+                    "previous_headlines": old, "period": [_stamp(issue["period_from"]), _stamp(issue["period_to"])],
+                    "coverage": stats}
+            for revision in range(2):
+                stage = "editor" if not revision else "editor_repair"
+                try:
+                    prompt = EDITOR if not revision else EDITOR + (
+                        "\nПредыдущий черновик не прошёл проверку (" + first_error +
+                        "). Создай исправленный выпуск с исходными ID. "
+                        "Если нет надёжного источника для необязательного раздела, оставь его пустым. "
+                        "Лучше короткий достоверный выпуск, чем неподтверждённое утверждение."
+                    )
+                    result = normalize_draft(ai(conn, issue, prompt, data), final)
+                    stage = "render" if not revision else "render_repair"
+                    title, body, refs, quote_id = render(result, final, stats, old)
+                    stats["active_day"] = len(final) >= 20 and bool(result["main_event"]["ids"])
+                    full_length = len(format_issue({"period_from": issue["period_from"],
+                        "period_to": issue["period_to"], "draft": body, "stats_json": _json(stats)}, 1))
+                    if full_length > 2500:
+                        raise EditorialError("formatted_body_too_long")
+                    break
+                except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                    first_error = _diagnostic(stage, exc)
+                    log.warning("ASTRA NEWS: issue=%s %s", issue["id"], first_error)
+                    if revision or _budget_left(conn, issue) < 1:
+                        raise
+                    stats["editor_repair"] = first_error
+        stage = "save"
+        _save_draft(conn, issue, title, body, refs, quote_id, stats)
         log.info("ASTRA NEWS: issue=%s prepared, stats=%s", issue["id"], _json(stats))
     except Exception as exc:
-        # Never log chat content, model output, API key, or the full HTTP error.
-        with db.atomic(conn):
+        # Fixed stage and reason, never raw archive, model output or HTTP details.
+        reason = _diagnostic(stage, exc)
+        with db._lock:
             current = _get(conn, issue["id"])
-            terminal = current["attempts"]>=MAX_ATTEMPTS or current["api_calls"]>=MAX_CALLS
+        if not current or current["status"] != "generating":
+            log.warning("ASTRA NEWS: issue=%s %s", issue["id"], reason)
+            return
+        terminal = current["attempts"] >= MAX_ATTEMPTS or current["api_calls"] >= MAX_CALLS
+        if terminal and stats is not None and stage != "save":
+            # Never misrepresent a technical error as a day without events.
+            # No generated claims or quotations survive into the factual fallback.
+            try:
+                title, body, refs, quote_id = _fallback_issue(issue, stats, reason)
+                _save_draft(conn, issue, title, body, refs, quote_id, stats, reason)
+                log.warning("ASTRA NEWS: issue=%s prepared factual fallback (%s)", issue["id"], reason)
+                return
+            except Exception as fallback_exc:
+                reason = _diagnostic("fallback_save", fallback_exc)
+        with db.atomic(conn):
             conn.execute("""UPDATE astra_news_issues SET status=?,next_attempt=?,last_error=?
                 WHERE id=? AND status='generating'""",
                 ("failed" if terminal else "queued",(int(time.time()) if now is None else now)+60*current["attempts"],
-                 type(exc).__name__,issue["id"]))
-        log.warning("ASTRA NEWS: issue=%s generation failed (%s)", issue["id"], type(exc).__name__)
+                 reason,issue["id"]))
+        log.warning("ASTRA NEWS: issue=%s generation failed (%s)", issue["id"], reason)
 
 
 def tick(conn, name_lookup, now=None, ai=model_json):
