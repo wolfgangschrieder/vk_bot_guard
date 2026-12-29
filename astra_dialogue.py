@@ -90,15 +90,15 @@ def thread(conn, peer, reference, bot_id, limit=4):
     return result
 
 
-def confirmed_history(conn, peer, user, before_id, now, ttl, limit):
+def confirmed_history(conn, peer, user, before_id, now, ttl, limit, access="admin"):
     rows = conn.execute("""
         SELECT r.id,r.command,r.request_json FROM astra_ai_runs r
         WHERE r.peer_id=? AND r.requested_by=? AND r.id<? AND r.status='done'
           AND r.completed_at>=?
-          AND CASE WHEN json_valid(r.request_json) THEN json_extract(r.request_json,'$.access') END='admin'
+          AND CASE WHEN json_valid(r.request_json) THEN json_extract(r.request_json,'$.access') END=?
           AND EXISTS (SELECT 1 FROM astra_public_replies p WHERE p.run_id=r.id AND p.peer_id=r.peer_id)
         ORDER BY r.id DESC LIMIT ?
-    """, (peer, user, before_id, now-ttl, limit)).fetchall()
+    """, (peer, user, before_id, now-ttl, access, limit)).fetchall()
     items = []
     for row in reversed(rows):
         request = json.loads(row["request_json"])

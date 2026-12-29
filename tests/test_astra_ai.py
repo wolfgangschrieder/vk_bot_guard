@@ -424,7 +424,7 @@ class AstraDonutTests(unittest.TestCase):
         self.assertIn("шаблонных дисклеймеров", messages[0]["content"])
         self.assertIn("Не выдумывай воспоминания", messages[0]["content"])
         self.assertIn("приватные сведения", messages[0]["content"])
-        self.assertIn("Да, я здесь. Слушаю.", [item["content"] for item in messages])
+        self.assertNotIn("Да, я здесь. Слушаю.", [item["content"] for item in messages])
         self.assertIn("очень старое обсуждение встречи", messages[-1]["content"])
         self.assertIn("Память о старой встрече", messages[-1]["content"])
         self.assertIn("недавнее сообщение другого участника", messages[-1]["content"])
@@ -724,8 +724,8 @@ class AstraDonutTests(unittest.TestCase):
         with patch.object(astra_ai, "_route_request", return_value={"source": "general", "period": 86400}), \
              patch.object(astra_ai, "_deepseek", return_value="Тут") as api:
             astra_ai._run_analysis(*args)
-        self.assertIn("Собственные подтверждённые публичные ответы ASTRA", api.call_args.args[0][-1]["content"])
-        self.assertIn("Да, я здесь. Слушаю.", api.call_args.args[0][-1]["content"])
+        self.assertNotIn("Собственные подтверждённые публичные ответы ASTRA", api.call_args.args[0][-1]["content"])
+        self.assertNotIn("Да, я здесь. Слушаю.", api.call_args.args[0][-1]["content"])
 
     def test_61_global_reply_id_fallback_and_unconfirmed_send_not_remembered(self):
         import bot

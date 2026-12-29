@@ -63,6 +63,9 @@ def detailed_report(conn):
             stage_times = {}
             timings_present = 0
             style_retries = 0
+            intent_modes, quality_flags = {}, {}
+            public_memory_runs = local_route_runs = 0
+            input_sizes, answer_prompt_tokens = [], []
             for (raw,) in conn.execute("SELECT request_json FROM astra_ai_runs WHERE prompt_version=?", (version,)):
                 try:
                     data = json.loads(raw)
@@ -72,6 +75,17 @@ def detailed_report(conn):
                     continue
                 context = data.get("context_selection") or {}
                 if isinstance(context, dict):
+                    public_memory_runs += bool(context.get("public_memory_present"))
+                    local_route_runs += context.get("route_reason") in {"local_live", "local_addressed"}
+                    mode = context.get("intent_mode")
+                    if mode in {"casual","general","live","addressed","reply","followup","profile","analytical","deep"}:
+                        intent_modes[mode] = intent_modes.get(mode, 0) + 1
+                    for flag in context.get("quality_flags") or []:
+                        if flag in {"near_copy","too_long_for_turn","unsupported_action","formulaic_opening"}:
+                            quality_flags[flag] = quality_flags.get(flag, 0) + 1
+                    chars = context.get("answer_input_chars")
+                    if type(chars) is int and chars > 0:
+                        input_sizes.append(chars)
                     episode_runs += bool(context.get("episode_memory_present"))
                     thread_runs += bool(context.get("thread_count"))
                     memory_runs += bool(context.get("memory_present"))
@@ -99,6 +113,8 @@ def detailed_report(conn):
                     style_retries += call.get("stage") == "style_retry"
                     usage = call.get("usage")
                     if isinstance(usage, dict):
+                        if call.get("stage") == "answer" and type(usage.get("prompt_tokens")) is int:
+                            answer_prompt_tokens.append(usage["prompt_tokens"])
                         n = usage.get("total_tokens")
                         if type(n) is not int:
                             a,b = usage.get("prompt_tokens"),usage.get("completion_tokens")
@@ -112,6 +128,12 @@ def detailed_report(conn):
                         thread_context_runs=thread_runs, memory_context_runs=memory_runs,
                         followup_context_runs=followup_runs, confirmed_quote_runs=quote_runs,
                         style_retry_calls=style_retries, repeat_remaining_runs=repeat_remaining,
+                        public_memory_context_runs=public_memory_runs, local_route_runs=local_route_runs,
+                        intent_modes=intent_modes, quality_flags=quality_flags,
+                        p50_answer_input_chars=_percentile(input_sizes,.50),
+                        p95_answer_input_chars=_percentile(input_sizes,.95),
+                        p50_answer_prompt_tokens=_percentile(answer_prompt_tokens,.50),
+                        p95_answer_prompt_tokens=_percentile(answer_prompt_tokens,.95),
                         archive_selection_sizes=archive_sizes, runs_with_stage_timings=timings_present,
                         stage_latency_ms={name: {"count": len(values),
                             "p50": _percentile(values, .50), "p95": _percentile(values, .95)}

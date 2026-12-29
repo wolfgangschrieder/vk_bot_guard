@@ -44,7 +44,7 @@ def maintain(conn, peer, now):
     """, (peer, peer, MAX_EVENTS))
 
 
-def recall(conn, peer, query, now, start_at=None, end_at=None):
+def recall(conn, peer, query, now, start_at=None, end_at=None, *, broad=False):
     """Return only relevant dated summaries with surviving same-chat evidence."""
     start = max(now-TTL, start_at or 0)
     end = min(now+1, end_at if end_at is not None else now+1)
@@ -52,7 +52,7 @@ def recall(conn, peer, query, now, start_at=None, end_at=None):
         SELECT * FROM astra_episodes WHERE peer_id=? AND source_from>=? AND source_to<?
         ORDER BY source_to DESC,id DESC LIMIT ?
     """, (peer, start, end, MAX_EVENTS)).fetchall()
-    broad = astra_cortex.overview_request(query)
+    broad = broad or astra_cortex.overview_request(query)
     scored = []
     for row in rows:
         score = astra_cortex.match_score(query, row["topic"]+" "+row["summary"])
@@ -73,8 +73,8 @@ def recall(conn, peer, query, now, start_at=None, end_at=None):
         batch = all_ids[offset:offset+400]
         marks = ",".join("?" for _ in batch)
         surviving.update(x[0] for x in conn.execute(
-            f"SELECT id FROM astra_messages WHERE peer_id=? AND id IN ({marks})",
-            (peer, *batch)))
+            f"SELECT id FROM astra_messages WHERE peer_id=? AND created_at>=? AND created_at<? AND id IN ({marks})",
+            (peer, start, end, *batch)))
     result = []
     for _, row, ids in scored:
         if not set(ids).issubset(surviving):

@@ -227,7 +227,7 @@ class Astra90Tests(unittest.TestCase):
 
     def test_run_has_time_and_stage_timings_new_evaluation(self):
         row, api, _ = self.run_worker("что думаешь?")
-        self.assertEqual(row["prompt_version"],"astra-chat-9.0")
+        self.assertEqual(row["prompt_version"],"astra-chat-10.0")
         self.assertIn("2026-12-26T10:30:00",api.call_args.args[0][-1]["content"])
         metrics = json.loads(row["request_json"])
         self.assertIn("answer_context",metrics["stage_ms"])
@@ -235,6 +235,94 @@ class Astra90Tests(unittest.TestCase):
         report = evaluation.detailed_report(self.conn)[0]
         self.assertEqual(report["runs_with_stage_timings"],1)
         self.assertEqual(report["stage_latency_ms"]["answer"]["count"],1)
+
+    def test_100_live_uses_current_hour_and_skips_router(self):
+        old = self.archive(20, "Вчерашняя перепалка", at=self.now-7200)
+        fresh = self.archive(21, "Нынешний разговор о концерте")
+        future = self.archive(22, "Будущее сообщение", at=self.now+5)
+        row, api, router = self.run_worker("доложи обстановку")
+        router.assert_not_called()
+        self.assertEqual(api.call_count,1)
+        prompt = api.call_args.args[0][-1]["content"]
+        self.assertIn("Нынешний разговор о концерте",prompt)
+        self.assertNotIn("Вчерашняя перепалка",prompt)
+        self.assertNotIn("Будущее сообщение",prompt)
+        meta = json.loads(row["request_json"])["context_selection"]
+        self.assertEqual(meta["intent_mode"],"live")
+        self.assertEqual(meta["archive_source_ids"],[fresh])
+        self.assertNotIn(old,meta["recent_source_ids"])
+        self.assertNotIn(future,meta["recent_source_ids"])
+
+    def test_100_addressed_uses_fresh_author_not_old_profile(self):
+        self.archive(24,"Старые слова",author=11,name="Алексей Петров",at=self.now-7200)
+        self.archive(25,"Новый вопрос про кофе",author=11,name="Алексей Петров")
+        row, api, router = self.run_worker("ответь Алексей")
+        router.assert_not_called()
+        self.assertIn("Новый вопрос про кофе",api.call_args.args[0][-1]["content"])
+        self.assertNotIn("Старые слова",api.call_args.args[0][-1]["content"])
+        self.assertEqual(json.loads(row["request_json"])["context_selection"]["intent_mode"],"addressed")
+
+    def test_100_public_memory_selects_only_relevant_topics(self):
+        stored = [{"question":"Что было на концерте","astra_reply":"Играли джаз","published_at":1},
+                  {"question":"Как купить хлеб","astra_reply":"В магазине","published_at":2}]
+        with patch.object(mem,"recall_public_replies",return_value=json.dumps(stored)):
+            row, api, _ = self.run_worker("Что думаешь о концерте?")
+        self.assertIn("Играли джаз",api.call_args.args[0][-1]["content"])
+        self.assertNotIn("В магазине",api.call_args.args[0][-1]["content"])
+        self.assertTrue(json.loads(row["request_json"])["context_selection"]["public_memory_present"])
+
+    def test_100_contextual_name_resolution_requires_two_messages(self):
+        directory = [{"name":"иван","users":[{"id":11,"display_name":"Иван Петров"},
+                                              {"id":22,"display_name":"Иван Иванов"}]}]
+        recent = [{"author_id":11,"created_at":self.now-10,"text":"Привет"}]
+        args = (directory,"иван",recent,self.now,"что думаешь про Ивана")
+        self.assertEqual(intel.contextual_subject(*args),(None,""))
+        recent.append({"author_id":11,"created_at":self.now-5,"text":"Как дела"})
+        self.assertEqual(intel.contextual_subject(*args),(11,"unique_recent_author"))
+        self.assertEqual(intel.contextual_subject(directory,"иван",recent,self.now,"Иван болен?"),(None,""))
+        recent.append({"author_id":22,"created_at":self.now-3,"text":"Привет"})
+        self.assertEqual(intel.contextual_subject(*args),(None,""))
+
+    def test_100_sql_peak_hour_needs_no_api(self):
+        self.archive(30,"Один",at=self.now-120)
+        self.archive(31,"Два",at=self.now-60)
+        self.archive(32,"Другой час",at=self.now-3700)
+        row, api, router = self.run_worker("самый активный час сегодня")
+        api.assert_not_called()
+        router.assert_not_called()
+        self.assertIn("26.12.2026 10:00 — 2",row["response_text"])
+
+    def test_100_transient_invalid_choice_retries_once(self):
+        from unittest.mock import Mock
+        bad = Mock(status_code=200)
+        bad.json.return_value = {"choices":[None]}
+        good = Mock(status_code=200)
+        good.json.return_value = {"choices":[{"message":{"content":"Готово"}}]}
+        with patch.dict(ai.os.environ,{"DEEPSEEK_API_KEY":"test"}), patch.object(ai.requests,"post",side_effect=[bad,good]) as post:
+            self.assertEqual(ai._deepseek([{"role":"system","content":ai.SYSTEM_PROMPT}]),"Готово")
+        self.assertEqual(post.call_count,2)
+
+    def test_100_quality_retry_bounds_long_reply(self):
+        row, api, _ = self.run_worker("доложи обстановку",side_effect=["Слишком длинно. "*80,"Обсуждают музыку."])
+        self.assertEqual(api.call_count,2)
+        self.assertEqual(row["response_text"],"Обсуждают музыку.")
+        self.assertEqual(json.loads(row["request_json"])["context_selection"]["quality_flags"],[])
+
+    def test_100_delivered_donut_history_excludes_other_stale_and_undelivered(self):
+        import astra_dialogue
+        def add(text, user, timestamp, delivered, outbox_id):
+            with patch.object(mem.time,"time",return_value=timestamp):
+                run = mem.log_ai_run(self.conn,self.peer,user,text,prompt_version=ai.PROMPT_VERSION,
+                        status="done",request={"access":"donut","query":text},response_text="Не подтверждено")
+            if delivered:
+                mem.record_public_reply(self.conn,outbox_id=outbox_id,run_id=run,peer_id=self.peer,
+                    message_id=outbox_id,cmid=outbox_id,body="Подтверждено: "+text,published_at=timestamp)
+        add("старое",11,self.now-1900,True,40)
+        add("чужое",22,self.now-10,True,41)
+        add("недоставлено",11,self.now-10,False,42)
+        add("свежий диалог",11,self.now-5,True,43)
+        history = astra_dialogue.confirmed_history(self.conn,self.peer,11,999,self.now,1800,6,access="donut")
+        self.assertEqual([item["content"] for item in history],["свежий диалог","Подтверждено: свежий диалог"])
 
 
 if __name__ == "__main__":
