@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 MODEL = "deepseek-flash"
 API_URL = "https://api.deepseek.com/chat/completions"
 INTERVAL = 3600
+BACKLOG_INTERVAL = 300
 MAX_WAIT = 3 * INTERVAL
 MIN_MESSAGES = 20
 MAX_ROWS = 120
@@ -50,7 +51,10 @@ SYSTEM = """Ты — фоновый модуль памяти ASTRA. Верни 
 выраженные аргументы и позиции. Мнение ASTRA о конкретной реплике или аргументе —
 по существу, отдельно от фактов. Не приписывай мотивы и качества личности.
 Заметки chat только об общих темах без имён, идентификаторов и персональных подробностей.
-kind=event только scope=chat: значимый общий эпизод, предложение или решение.
+kind=event только scope=chat: законченный или продолжающийся общий эпизод,
+предложение, решение, заметная смена темы, интересная дискуссия или несколько
+разных аргументов. Если в партии есть разные существенные сюжеты, сохраняй
+несколько отдельных событий с реальными источниками, даже если итог ещё неизвестен.
 Отличай план/предложение от состоявшегося события. Укажи что именно обсуждали,
 не выдумывай дату или итог; время и источники определит программа. Не дублируй
 событие заметкой observation. Не создавай персональные event.
@@ -225,8 +229,16 @@ def _prepare(conn, peer, now):
         if state["maintenance_day"] != _day(now):
             _maintenance(conn, peer, now)
         cursor = int(state["last_message_id"])
-        if now - int(state["last_attempt_at"]) < INTERVAL:
-            return None
+        elapsed = now - int(state["last_attempt_at"])
+        if elapsed < INTERVAL:
+            if elapsed < BACKLOG_INTERVAL:
+                return None
+            # A busy chat can create more than 120 messages per hour.
+            # Catch up in bounded batches under the SAME monthly budget.
+            backlog = conn.execute("SELECT id FROM astra_messages WHERE peer_id=? AND id>? "
+                                   "ORDER BY id LIMIT 1 OFFSET ?",(peer,cursor,MAX_ROWS*2)).fetchone()
+            if backlog is None:
+                return None
         # An interrupted remote call may have been billed. Preserve its reservation.
         conn.execute("UPDATE astra_memory_analysis_runs SET status='interrupted',completed_at=? "
                      "WHERE peer_id=? AND status='reserved' AND created_at<=?",
@@ -235,8 +247,12 @@ def _prepare(conn, peer, now):
         conn.execute("UPDATE astra_memory_engine_state SET last_attempt_at=? WHERE peer_id=?",
                      (now, peer))
         rows = conn.execute("""
-            SELECT id,author_id,text,archived_at FROM astra_messages
-            WHERE peer_id=? AND id>? ORDER BY id LIMIT ?
+            SELECT m.id,m.author_id,m.text,m.archived_at,
+                COALESCE((SELECT group_concat(t.transcript,' ')
+                          FROM astra_transcripts t
+                          WHERE t.peer_id=m.peer_id AND t.message_identity=m.identity
+                            AND t.status='done'),'') AS voice
+            FROM astra_messages m WHERE m.peer_id=? AND m.id>? ORDER BY m.id LIMIT ?
         """, (peer,cursor,MAX_ROWS)).fetchall()
         if not rows:
             return None
@@ -244,7 +260,7 @@ def _prepare(conn, peer, now):
         chars, end, oldest = 0, cursor, None
         for row in rows:
             mid, user = int(row["id"]), int(row["author_id"])
-            text = _clean(row["text"])
+            text = _clean(str(row["text"] or "")+(" [голосовое] "+str(row["voice"]) if row["voice"] else ""))
             if not text or text.startswith("/") or len(text) < 3:
                 end = mid
                 continue

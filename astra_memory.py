@@ -1058,8 +1058,8 @@ def recall_public_replies(conn, peer_id: int, query: str, now: int) -> str:
                 AND r.peer_id=p.peer_id
                 LEFT JOIN astra_users u ON u.peer_id=p.peer_id AND u.user_id=r.requested_by"""
     recent = conn.execute(f"""SELECT {columns} {source}
-        WHERE p.peer_id=? AND p.published_at>=?
-        ORDER BY p.published_at DESC,p.outbox_id DESC LIMIT 8""", (peer_id, now - 3600)).fetchall()
+        WHERE p.peer_id=? AND p.published_at>=? AND p.published_at<=?
+        ORDER BY p.published_at DESC,p.outbox_id DESC LIMIT 8""", (peer_id, now - 3600, now)).fetchall()
     import astra_cortex
     stop_words = {"астра", "что", "как", "это", "мне", "тебе", "твой", "тебя", "про", "свои",
                   "свое", "почему", "скажи", "помнишь", "расскажи", "было", "сегодня", "чат", "чате"}
@@ -1075,8 +1075,8 @@ def recall_public_replies(conn, peer_id: int, query: str, now: int) -> str:
                 if len(astra_cortex.word_root(term)) >= 5 else f"% {term} %")))
         criteria = " OR ".join("(' ' || p.search_text || ' ') LIKE ?" for _ in patterns)
         relevant = conn.execute(f"""SELECT {columns} {source}
-            WHERE p.peer_id=? AND ({criteria})
-            ORDER BY p.published_at DESC,p.outbox_id DESC LIMIT 60""", (peer_id, *patterns)).fetchall()
+            WHERE p.peer_id=? AND p.published_at<=? AND ({criteria})
+            ORDER BY p.published_at DESC,p.outbox_id DESC LIMIT 60""", (peer_id, now, *patterns)).fetchall()
         older = sorted(relevant, key=lambda r: (
             astra_cortex.match_score(query, r["command"] + " " + r["body"]),
             r["published_at"], r["outbox_id"]), reverse=True)
@@ -1090,7 +1090,7 @@ def recall_public_replies(conn, peer_id: int, query: str, now: int) -> str:
         request = json.loads(row["request_json"])
         record = {"published_at": row["published_at"], "author_of_question": row["name"] or "участник",
                   "question": str(request.get("query") or row["command"])[:160],
-                  "astra_reply": row["body"][:280]}
+                  "astra_reply": row["body"][:850]}
         negative = conn.execute("""
             SELECT 1 FROM astra_reply_feedback f JOIN astra_public_replies p ON p.run_id=f.run_id
             AND p.peer_id=f.peer_id

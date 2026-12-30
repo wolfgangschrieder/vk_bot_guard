@@ -227,7 +227,7 @@ class Astra90Tests(unittest.TestCase):
 
     def test_run_has_time_and_stage_timings_new_evaluation(self):
         row, api, _ = self.run_worker("что думаешь?")
-        self.assertEqual(row["prompt_version"],"astra-chat-10.0")
+        self.assertEqual(row["prompt_version"],"astra-chat-11.0")
         self.assertIn("2026-12-26T10:30:00",api.call_args.args[0][-1]["content"])
         metrics = json.loads(row["request_json"])
         self.assertIn("answer_context",metrics["stage_ms"])
@@ -236,8 +236,8 @@ class Astra90Tests(unittest.TestCase):
         self.assertEqual(report["runs_with_stage_timings"],1)
         self.assertEqual(report["stage_latency_ms"]["answer"]["count"],1)
 
-    def test_100_live_uses_current_hour_and_skips_router(self):
-        old = self.archive(20, "Вчерашняя перепалка", at=self.now-7200)
+    def test_110_live_uses_six_hour_background_and_skips_router(self):
+        old = self.archive(20, "Вчерашняя перепалка", at=self.now-7*3600)
         fresh = self.archive(21, "Нынешний разговор о концерте")
         future = self.archive(22, "Будущее сообщение", at=self.now+5)
         row, api, router = self.run_worker("доложи обстановку")
@@ -323,6 +323,85 @@ class Astra90Tests(unittest.TestCase):
         add("свежий диалог",11,self.now-5,True,43)
         history = astra_dialogue.confirmed_history(self.conn,self.peer,11,999,self.now,1800,6,access="donut")
         self.assertEqual([item["content"] for item in history],["свежий диалог","Подтверждено: свежий диалог"])
+
+    def test_110_daily_overview_covers_earlier_and_later_discussion(self):
+        import astra_retrieval as retrieval
+        # Six separated episodes, plus a dense burst at the end.
+        start,_=ai._actual_period("сегодня",{"period":86400},self.now)
+        for block in range(6):
+            for j in range(15):
+                self.archive(200+block*20+j,f"Сюжет {block}: обсуждение события {j}",
+                    author=11+block%2,name="Участник",at=start+block*5000+j)
+        for j in range(60):
+            self.archive(500+j,f"Недавний поток {j}",at=self.now-80+j)
+        first=self.conn.execute("SELECT MIN(id) FROM astra_messages").fetchone()[0]
+        brief=json.dumps({"observations":[{"observation":"Обсуждалось несколько тем","sources":[first]}]})
+        row,api,router=self.run_worker("что было сегодня в течение дня",side_effect=[
+            brief,"Утром обсуждали несколько событий, затем появились другие темы. Ближе к моменту запроса разговор переместился к новому обсуждению."])
+        self.assertEqual(row["status"],"done")
+        router.assert_not_called()
+        self.assertEqual(api.call_count,2)
+        prompt=api.call_args.args[0][-1]["content"]
+        self.assertIn("Сюжет 0:",prompt)
+        self.assertIn("Сюжет 5:",prompt)
+        self.assertIn("Недавний поток",prompt)
+        selection=json.loads(row["request_json"])["context_selection"]
+        self.assertGreaterEqual(sum(w["sampled"]>0 for w in selection["time_windows"]),5)
+        self.assertGreater(selection["archive_span_seconds"],25000)
+        self.assertTrue(selection["evidence_synthesis"])
+
+    def test_110_search_keeps_old_hit_despite_recent_keyword_flood(self):
+        import astra_retrieval as retrieval
+        old=self.archive(100,"Концерт решили проводить в субботу",at=self.now-2*86400)
+        for j in range(70):
+            self.archive(101+j,"Концерт обсуждают сейчас "+str(j),at=self.now-100+j)
+        rows=retrieval.diversified_search(self.conn,self.peer,"концерт",self.now-3*86400,self.now+1,36)
+        self.assertIn(old,{r["id"] for r in rows})
+        self.assertLessEqual(len(rows),36)
+
+    def test_110_game_continues_across_public_participants(self):
+        with patch.object(mem.time,"time",return_value=self.now-60):
+            run=mem.log_ai_run(self.conn,self.peer,11,"Викторина",status="done",
+                request={"query":"играем в своя игра, тема история","access":"admin"},response_text="Вопрос для игры")
+        mem.record_public_reply(self.conn,outbox_id=654,run_id=run,peer_id=self.peer,
+            message_id=654,cmid=654,body="Вопрос для «Своей игры», тема история, 500 очков.",published_at=self.now-60)
+        self.conn.commit()
+        row,api,router=self.run_worker("музыка за 200",answer="Вопрос: как называется струнный инструмент с шестью струнами?")
+        router.assert_not_called()
+        prompt=api.call_args.args[0][-1]["content"]
+        self.assertIn("категорию и цену возьми из ТЕКУЩЕГО запроса",prompt)
+        self.assertIn("Вопрос для",prompt)
+        sel=json.loads(row["request_json"])["context_selection"]
+        self.assertTrue(sel["public_dialogue_present"])
+
+    def test_110_correction_contains_actual_previous_answer(self):
+        history=[{"role":"user","content":"Дай совет"},{"role":"assistant","content":"Мой совет был слишком резким."}]
+        self.assertEqual(intel.choose_history("а ты не слишком резко сказала?",history),history)
+        self.assertEqual(intel.choose_history("что такое фотосинтез",history),[])
+        self.assertNotEqual(intel.expanded_query("а ты не слишком резко сказала?",history),"а ты не слишком резко сказала?")
+
+    def test_110_self_profile_reads_own_actual_history(self):
+        old=self.archive(100,"Предложение устроить встречу",author=99,name="Тестовый Автор",at=self.now-5*86400)
+        self.archive(101,"Совсем другая тема",author=11)
+        row,api,router=self.run_worker("кто я такая")
+        router.assert_not_called()
+        self.assertIn("Предложение устроить встречу",api.call_args.args[0][-1]["content"])
+        meta=json.loads(row["request_json"])["context_selection"]
+        self.assertTrue(meta["author_filter"])
+        self.assertIn(old,meta["archive_source_ids"])
+
+    def test_110_evidence_brief_rejects_unknown_sources(self):
+        import astra_retrieval as retrieval
+        raw=json.dumps({"observations":[{"observation":"valid","sources":[1]},
+                                      {"observation":"fabricated","sources":[999]}]})
+        result=json.loads(retrieval.evidence_synthesis(raw,[{"id":1}]))
+        self.assertEqual(result,[{"observation":"valid","sources":[1]}])
+
+    def test_110_general_definition_does_not_inject_unrelated_chat(self):
+        self.archive(100,"Соседняя посторонняя перепалка")
+        row,api,_=self.run_worker("что такое фотосинтез")
+        self.assertNotIn("Соседняя посторонняя перепалка",api.call_args.args[0][-1]["content"])
+        self.assertEqual(json.loads(row["request_json"])["context_selection"]["recent_count"],0)
 
 
 if __name__ == "__main__":

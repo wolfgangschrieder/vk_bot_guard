@@ -66,6 +66,8 @@ def detailed_report(conn):
             intent_modes, quality_flags = {}, {}
             public_memory_runs = local_route_runs = 0
             input_sizes, answer_prompt_tokens = [], []
+            timeline_runs = synthesis_runs = public_dialogue_runs = 0
+            coverage_ratios, spans = [], []
             for (raw,) in conn.execute("SELECT request_json FROM astra_ai_runs WHERE prompt_version=?", (version,)):
                 try:
                     data = json.loads(raw)
@@ -76,12 +78,23 @@ def detailed_report(conn):
                 context = data.get("context_selection") or {}
                 if isinstance(context, dict):
                     public_memory_runs += bool(context.get("public_memory_present"))
-                    local_route_runs += context.get("route_reason") in {"local_live", "local_addressed"}
+                    local_route_runs += context.get("route_reason") in {"local_live", "local_addressed","local_timeline","local_self","local_community","local_game"}
+                    timeline_runs += bool(context.get("timeline_memory_present"))
+                    synthesis_runs += bool(context.get("evidence_synthesis"))
+                    public_dialogue_runs += bool(context.get("public_dialogue_present"))
+                    windows = context.get("time_windows")
+                    if isinstance(windows,list) and windows:
+                        occupied=[w for w in windows if isinstance(w,dict) and w.get("messages",0)>0]
+                        if occupied:
+                            coverage_ratios.append(round(100*sum(w.get("sampled",0)>0 for w in occupied)/len(occupied),1))
+                    span=context.get("archive_span_seconds")
+                    if type(span) is int and span>=0 and context.get("archive_count"):
+                        spans.append(span)
                     mode = context.get("intent_mode")
                     if mode in {"casual","general","live","addressed","reply","followup","profile","analytical","deep"}:
                         intent_modes[mode] = intent_modes.get(mode, 0) + 1
                     for flag in context.get("quality_flags") or []:
-                        if flag in {"near_copy","too_long_for_turn","unsupported_action","formulaic_opening"}:
+                        if flag in {"near_copy","too_long_for_turn","unsupported_action","formulaic_opening","scope_too_short","possible_self_contradiction","narrow_evidence_coverage"}:
                             quality_flags[flag] = quality_flags.get(flag, 0) + 1
                     chars = context.get("answer_input_chars")
                     if type(chars) is int and chars > 0:
@@ -130,6 +143,10 @@ def detailed_report(conn):
                         style_retry_calls=style_retries, repeat_remaining_runs=repeat_remaining,
                         public_memory_context_runs=public_memory_runs, local_route_runs=local_route_runs,
                         intent_modes=intent_modes, quality_flags=quality_flags,
+                        timeline_runs=timeline_runs, evidence_synthesis_runs=synthesis_runs,
+                        public_dialogue_runs=public_dialogue_runs,
+                        median_temporal_coverage_pct=_percentile(coverage_ratios,.50),
+                        median_archive_span_seconds=_percentile(spans,.50),
                         p50_answer_input_chars=_percentile(input_sizes,.50),
                         p95_answer_input_chars=_percentile(input_sizes,.95),
                         p50_answer_prompt_tokens=_percentile(answer_prompt_tokens,.50),

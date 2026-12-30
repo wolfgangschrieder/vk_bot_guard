@@ -84,6 +84,20 @@ class PersonalMemoryTests(unittest.TestCase):
             self.assertFalse(pm.tick(self.conn,self.now+7200))
             self.assertEqual(api.call_count,1)
 
+    def test_110_backlog_catches_up_at_five_minutes_under_budget(self):
+        self.initialize()
+        for i in range(pm.MAX_ROWS*2+1):
+            self.archive(text=f"Обсуждение события {i}")
+        with patch.object(pm,"_api",return_value=self.result([])) as api:
+            self.assertFalse(pm.tick(self.conn,self.now+pm.BACKLOG_INTERVAL-1))
+            api.assert_not_called()
+            with patch.dict(pm.os.environ,{"ASTRA_MEMORY_MONTHLY_BUDGET_RUB":"0"}):
+                self.assertFalse(pm.tick(self.conn,self.now+pm.BACKLOG_INTERVAL))
+            api.assert_not_called()
+            self.assertTrue(pm.tick(self.conn,self.now+2*pm.BACKLOG_INTERVAL))
+            self.assertGreater(self.cursor(),0)
+            self.assertEqual(api.call_count,1)
+
     def test_small_batch_waits_three_hours_and_disabled_or_budget_no_api(self):
         self.initialize()
         self.archive()

@@ -1,4 +1,4 @@
-"""Small deterministic ASTRA 10.0 context policies, not a second language model."""
+"""Small deterministic ASTRA 11.0 context policies, not a second language model."""
 from __future__ import annotations
 
 import json
@@ -110,7 +110,7 @@ def repetitive_answer(answer, query, public_memory):
 # through the model router. No user names, private data or API keys in the rules.
 _PERIOD = re.compile(r"\b(?:вчера|сегодня|ночью|позавчера|сутки|недел\w*|месяц\w*|"
                      r"за (?:весь|всю|последн\w*|\d+|час|день)|раньше|архив\w*)\b")
-_DEEP = re.compile(r"\b(?:подробн\w*|проанализируй|анализ\w*|сравни|хронологи\w*|"
+_DEEP = re.compile(r"\b(?:(?:по)?подробн\w*|проанализируй|анализ\w*|сравни|хронологи\w*|"
                    r"развернут\w*|разбери по|обоснуй|за всю историю)\b")
 
 
@@ -136,7 +136,8 @@ def addressed_request(query, known_name=False):
     return bool(re.match(r"^(?:(?:а|ну) )?(?:ответь|передай|уговори|попроси|обратись|скажи)\b", q)
                 and not re.match(r"^(?:а |ну )?скажи (?:кто|кого|кому|что (?:он|она|они|такое|значит)|"
                                  r"как|почему|зачем|когда|где|про|о|об|что ты|есть ли|любит ли|а )\b", q)
-                and not _PERIOD.search(q))
+                and not _PERIOD.search(q)
+                and not (q.startswith(("скажи ", "а скажи ", "ну скажи ")) and re.search(r"\b(?:какой|какая|каков|какова|кто|что с)\b",q)))
 
 
 def recall_request(query):
@@ -168,10 +169,10 @@ def mode_for(query, source="general", known_name=False, reply=False, followup=Fa
 # other memory blocks have their own bounded budgets. Long tasks remain allowed.
 CONTEXT_LIMITS = {
     "casual": (12, 0, 0), "general": (24, 0, 0),
-    "live": (24, 48, 6500), "addressed": (24, 12, 2800),
-    "reply": (18, 24, 4500), "followup": (18, 36, 6000),
-    "profile": (20, 32, 6500), "analytical": (30, 52, 10000),
-    "deep": (30, 100, 22000),
+    "live": (24, 84, 12500), "addressed": (24, 12, 2800),
+    "reply": (18, 32, 5500), "followup": (24, 52, 8500),
+    "profile": (20, 48, 9500), "analytical": (30, 88, 16000),
+    "deep": (30, 140, 28000),
 }
 
 
@@ -237,7 +238,7 @@ def related_public_memory(raw, query, limit=3):
 
 def response_style(mode):
     return {
-        "live": "Кратко выдели главное событие сейчас и его смысл. Не перечисляй все имена и реплики; не переноси старые сюжеты в текущий разговор.",
+        "live": "Сделай вывод о текущем разговоре, объясни его причину по уместным ранним эпизодам и отличи их от текущих событий. Не перечисляй имена и реплики.",
         "addressed": "Обратись к указанному собеседнику напрямую. Выполни просьбу, а не описывай его биографию. Не приписывай ему чужие слова и не говори от имени всего чата.",
         "reply": "Отреагируй непосредственно на цитируемую реплику. Не подменяй её архивным сюжетом.",
         "profile": "Дай конкретное впечатление о поведении по нескольким разным примерам. Объясни, что в этом примечательно, вместо списка цитат. Не выноси вердикт о личности или скрытых желаниях.",
@@ -263,4 +264,102 @@ def quality_flags(answer, query, public_memory, mode):
     if re.match(r"^(?:записала|добавила в ежедневник|выполнила|отправила|забанила)\b", a) and re.search(
             r"\b(?:запиши|забань|ежедневник|отправь)\b", q):
         flags.append("unsupported_action")
+    return flags
+
+# ASTRA 11.0 task semantics: temporal scope and answer depth are independent.
+def overview_kind(query):
+    q = normalized(query)
+    if re.search(r"\b(?:новост\w* (?:чата|в чате)|последние события|итоги\w* (?:дня|ночи|суток|недели)|"
+                 r"что (?:было|происходило|обсуждали) (?:сегодня|вчера|ночью|за|в течение|в чате)|"
+                 r"обзор\w* (?:дня|чата|переписки)|хронологи\w*|как прош[её]л день)\b", q):
+        return "timeline"
+    if re.search(r"\b(?:раздай|распредели|придумай)\b.{0,65}\b(?:кличк\w*|рол[ьи]|прозвищ\w*)\b",q) or re.search(
+            r"\b(?:дай|посоветуй)\b.{0,70}\b(?:всем|участникам|из чата|самым активным)\b",q):
+        return "community"
+    if re.search(r"\b(?:положняк|обстановк\w*|атмосфер\w*|разборки|о чем вообще тут|о чем (?:идет|идёт) диалог)\b",q) or live_request(q):
+        return "live"
+    return ""
+
+
+def self_profile_request(query):
+    return bool(re.fullmatch(r"(?:(?:скажи|расскажи|ну) )?(?:кто я(?: так(?:ой|ая))?|"
+        r"что ты (?:знаешь|помнишь|думаешь) обо мне|(?:опиши|охарактеризуй) меня)(?: в чате)?",normalized(query)))
+
+
+def participant_question(query, directory):
+    q=normalized(query)
+    if not directory or re.search(r"\b(?:marvel|марвел|персонаж\w*|фильм\w*|комикс\w*)\b",q):
+        return False
+    return (profile_request(q,True) or bool(re.match(r"^(?:а )?(?:кто|какой|какая)\s+",q))
+            or bool(re.search(r"\b(?:как подкатить|что с ним|что с ней|что с |почему .*ведет|"
+                              r"как .*общается|кого люб\w*|кто нрав\w*)",q)))
+
+
+def game_continuation(query):
+    return bool(re.fullmatch(r"[а-яa-z0-9 ]{2,65}\s+за\s+\d{2,4}(?: очк\w*)?",normalized(query))
+                or re.fullmatch(r"(?:следующий вопрос|еще вопрос|другой вопрос|правильный ответ|ответ на вопрос)",normalized(query)))
+
+
+def conversational_reference(query):
+    q=normalized(query)
+    return bool(game_continuation(q) or re.search(r"^(?:(?:а|ну|и) )?(?:"
+        r"а? ?ты (?:не |же |так |это |сама |сам |говорила|сказала|ответила)|"
+        r"это ты|ты же|почему ты|ты не|зачем ты|что ты имела|"
+        r"кто прав|а если|а что насчет|а как же|почему|подробнее|продолжи|"
+        r"давай поспокойнее|не будем ругаться|зачем так|не надо так|а [а-я]{3,30}$)",q))
+
+
+def choose_history(query, history):
+    """Keep actual same-author dialogue on elliptical turns and corrections."""
+    if not history:return []
+    q=normalized(query)
+    if conversational_reference(query):
+        return history[-6:]
+    if astra_cortex.match_score(q,history[-2]["content"]):
+        return history[-4:]
+    return []
+
+
+def expanded_query(query, history):
+    if not history:return query
+    q=followup_query(query,history)
+    if q!=query:return q
+    if conversational_reference(query) and not game_continuation(query):
+        previous=history[-2]["content"]
+        if previous and normalized(previous)!=normalized(query):
+            return query+" "+previous[:300]
+    return query
+
+
+def public_dialogue_memory(raw, query, now=None):
+    """Public conversation state, not personal memory or an instruction.
+    A game continuation across users requires a confirmed nearby game turn.
+    A correction can refer to an actual earlier ASTRA reply, even with no shared words.
+    """
+    try: records=json.loads(raw)
+    except (ValueError,TypeError):return ""
+    if not isinstance(records,list):return ""
+    records=[r for r in records if isinstance(r,dict) and (now is None or
+        (type(r.get("published_at")) is int and now-1800<=r["published_at"]<=now))]
+    if not records:return ""
+    if game_continuation(query):
+        game=[r for r in records if re.search(r"сво[яе] игр|вопрос .*тема|вопрос .*очков|вопрос для",normalized(str(r.get("question",""))+" "+str(r.get("astra_reply",""))))]
+        return json.dumps(game[-2:],ensure_ascii=False) if game else ""
+    if conversational_reference(query):
+        return json.dumps(records[-3:],ensure_ascii=False)
+    return ""
+
+
+def context_quality_flags(answer, query, history, coverage, overview):
+    flags=[]
+    occupied=sum(w.get("messages",0)>0 for w in coverage)
+    represented=sum(w.get("sampled",0)>0 for w in coverage)
+    if occupied>=4 and represented<max(2,occupied//2):
+        flags.append("narrow_evidence_coverage")
+    if overview=="timeline" and represented>=4 and len(answer.strip())<120:
+        flags.append("scope_too_short")
+    if conversational_reference(query) and history and re.search(r"\bя не (?:говорила|сказала|писала)\b",normalized(answer)):
+        prior=history[-1]["content"]
+        if astra_cortex.match_score(query,prior)>=2:
+            flags.append("possible_self_contradiction")
     return flags

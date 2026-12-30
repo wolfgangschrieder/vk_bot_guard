@@ -394,7 +394,7 @@ class AstraDonutTests(unittest.TestCase):
         )
         self.conn.commit()
         with patch.object(astra_ai.threading, "Thread") as thread:
-            self.address(text="/астра что обсуждали за всё время?")
+            self.address(text="/астра найди обсуждение встречи за всё время?")
             args = thread.call_args.kwargs["args"]
         router = {"source": "archive", "all_time": True, "search_query": "", "author_id": None}
         responses = []
@@ -779,7 +779,7 @@ class AstraDonutTests(unittest.TestCase):
             api.assert_not_called()
 
     def test_61_api_router_failure_with_successful_fallback_is_not_refunded(self):
-        args = self._queued("/астра что обсуждали в чате?")
+        args = self._queued("/астра где обсуждали встречу в чате?")
         with patch.object(astra_ai, "_deepseek", side_effect=[RuntimeError("router offline"), "Привет"]):
             astra_ai._run_analysis(*args)
         self.assertEqual(self.used(), 1)
@@ -980,7 +980,7 @@ class AstraDonutTests(unittest.TestCase):
         self.assertNotIn(100, astra_ai._ACTIVE_ADMINS)
 
     def test_62_router_read_timeout_falls_back_without_refunding_success(self):
-        args = self._queued("/астра что обсуждали в чате?")
+        args = self._queued("/астра где обсуждали встречу в чате?")
         response = Mock(status_code=200)
         response.json.return_value = {"choices": [{"message": {"content": "Вот ответ"}}]}
         with patch.dict(astra_ai.os.environ, {"DEEPSEEK_API_KEY": "test-key"}), \
