@@ -501,10 +501,16 @@ def has_non_text_content(message) -> bool:
     return False
 
 
+def is_new_year_night(now=None) -> bool:
+    timestamp = int(time.time()) if now is None else int(now)
+    local = datetime.fromtimestamp(timestamp, config.CHAT_TZ)
+    return (local.month, local.day) == (1, 1) and 0 <= local.hour < config.MORNING_POST_HOUR
+
+
 def is_night_mode_active(now=None) -> bool:
     timestamp = int(time.time()) if now is None else int(now)
     local = datetime.fromtimestamp(timestamp, config.CHAT_TZ)
-    return 0 <= local.hour < config.MORNING_POST_HOUR
+    return (local.month, local.day) != (1, 1) and 0 <= local.hour < config.MORNING_POST_HOUR
 
 
 def is_active_chat_hero(conn, user_id: int, now=None) -> bool:
@@ -1013,10 +1019,11 @@ def build_morning_message(stat_date: date, weather_line: str | None = None,
         lines.append(f"🧥 Совет дня: {advice['text']}")
     if question:
         lines.append(f"💬 Вопрос дня: {question['text']}")
-    lines.extend((
-        "",
-        "🌅 Ночной режим чата отключён. Всем участникам снова доступны сообщения любого типа.",
-    ))
+    if (stat_date.month, stat_date.day) != (1, 1):
+        lines.extend((
+            "",
+            "🌅 Ночной режим чата отключён. Всем участникам снова доступны сообщения любого типа.",
+        ))
     return "\n".join(lines)
 
 
@@ -3262,6 +3269,7 @@ def process_message(vk, conn, message) -> None:
             and not db.is_premium_user(conn, from_id, now)
             and not (is_night_mode_active(now)
                      and is_active_chat_hero(conn, from_id, now))
+            and not is_new_year_night(now)
             and not db.claim_interval_cooldown(
                 conn, from_id, "audio_recording", now, 60 * 60,
             )):
@@ -3766,7 +3774,7 @@ def scheduler_tick(vk, conn, now=None):
                                       vk, conn, yesterday, include_records=True,
                                       include_night_mode_notice=(
                                           cursor == now.date()
-                                          and now < midnight.replace(hour=config.MORNING_POST_HOUR)
+                                          and is_night_mode_active(int(now.timestamp()))
                                       ),
                                   ))
                         if queued:
